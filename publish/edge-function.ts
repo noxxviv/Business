@@ -10,11 +10,11 @@
 // at a pinned commit, and this function 302-redirects the root URL there,
 // while remaining the API backend via FUNC below.
 
-const PAGE_URL = 'https://raw.githack.com/noxxviv/Business/caed3b338d41464944701aad6f7901d972ac76a1/site/index.html';
+const PAGE_URL = 'https://raw.githack.com/noxxviv/Business/77b7060d590087b281ce1a2985425612bf6db940/site/index.html';
 // Admin panel was previously returned as an HTML body, which the gateway
 // also downgrades to text/plain. It now lives as site/admin.html and
 // ?page=admin redirects there (same static-host rationale as PAGE_URL).
-const ADMIN_URL = 'https://raw.githack.com/noxxviv/Business/caed3b338d41464944701aad6f7901d972ac76a1/site/admin.html';
+const ADMIN_URL = 'https://raw.githack.com/noxxviv/Business/77b7060d590087b281ce1a2985425612bf6db940/site/admin.html';
 const FUNC = 'https://ncgpyqstrnyljthfawbs.supabase.co/functions/v1/freelancer-os';
 
 const CORS: Record<string, string> = {
@@ -78,7 +78,7 @@ Deno.serve(async (req: Request) => {
       const email = String(body.email || '').trim().slice(0, 180);
       const plan = ['basic', 'pro', 'full'].includes(body.plan) ? body.plan : 'pro';
       const note = String(body.note || '').trim().slice(0, 1000);
-      if (name.length < 2 || !/^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(email))
+      if (name.length < 2 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))
         return json({ error: 'الاسم أو البريد غير صحيح' }, 400);
       const code = 'FOS-' + Math.random().toString(36).slice(2, 8).toUpperCase();
       const ins = await fetch(`${dbUrl}/rest/v1/fos_orders`, {
@@ -105,7 +105,7 @@ Deno.serve(async (req: Request) => {
       }
       if (op === 'set_payment') {
         const value = String(body.value || '').trim().slice(0, 500);
-        if (value && !/^https?:\\/\\//i.test(value)) return json({ error: 'رابط غير صالح' }, 400);
+        if (value && !/^https?:\/\//i.test(value)) return json({ error: 'رابط غير صالح' }, 400);
         const up = await fetch(`${dbUrl}/rest/v1/fos_settings?key=eq.payment_url`, {
           method: 'PATCH', headers,
           body: JSON.stringify({ value, updated_at: new Date().toISOString() }),
