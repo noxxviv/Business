@@ -10,24 +10,24 @@
 // at a pinned commit, and this function 302-redirects the root URL there,
 // while remaining the API backend via FUNC below.
 
-const PAGE_URL = 'https://raw.githack.com/noxxviv/Business/206b4668ca144b5b8578926a56ffef55edead53c/site/index.html';
+const PAGE_URL = 'https://raw.githack.com/noxxviv/Business/caed3b338d41464944701aad6f7901d972ac76a1/site/index.html';
+// Admin panel was previously returned as an HTML body, which the gateway
+// also downgrades to text/plain. It now lives as site/admin.html and
+// ?page=admin redirects there (same static-host rationale as PAGE_URL).
+const ADMIN_URL = 'https://raw.githack.com/noxxviv/Business/caed3b338d41464944701aad6f7901d972ac76a1/site/admin.html';
 const FUNC = 'https://ncgpyqstrnyljthfawbs.supabase.co/functions/v1/freelancer-os';
 
 const CORS: Record<string, string> = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Headers': 'content-type',
   'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-  'Content-Type': 'application/json; charset=utf-8',
 };
 
-const json = (data: unknown, status = 200) =>
-  new Response(JSON.stringify(data), { status, headers: CORS });
-
-const html = (body: string, status = 200) =>
-  new Response(body, {
-    status,
-    headers: { ...CORS, 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store, max-age=0' },
-  });
+const json = (data: unknown, status = 200) => {
+  const h = new Headers(CORS);
+  h.set('Content-Type', 'application/json; charset=utf-8');
+  return new Response(JSON.stringify(data), { status, headers: h });
+};
 
 function db() {
   const url = Deno.env.get('SUPABASE_URL') || '';
@@ -44,81 +44,6 @@ async function getPaymentUrl(): Promise<string> {
   return rows?.[0]?.value || '';
 }
 
-function adminPage(): string {
-  return `<!DOCTYPE html><html lang="ar" dir="rtl"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<title>لوحة إدارة منظومة المستقل العربي</title>
-<style>
-body{font-family:Tahoma,'Segoe UI',sans-serif;background:#f8fafc;color:#1e293b;margin:0;padding:24px}
-.wrap{max-width:1000px;margin:auto}h1{color:#14213d;font-size:24px}
-.card{background:#fff;border:1px solid #e2e8f0;border-radius:14px;padding:20px;margin:16px 0}
-input,select{padding:10px;border:1px solid #cbd5e1;border-radius:8px;font-family:inherit;font-size:14px}
-button{background:#0f766e;color:#fff;border:0;border-radius:8px;padding:10px 18px;font-weight:700;cursor:pointer;font-family:inherit}
-button.sec{background:#475569}table{width:100%;border-collapse:collapse;font-size:13px;margin-top:12px}
-th,td{border-bottom:1px solid #e2e8f0;padding:9px;text-align:right}th{background:#0f766e;color:#fff}
-small{color:#64748b}.msg{color:#0f766e;font-weight:700;min-height:20px;margin-top:8px}
-</style></head><body><div class="wrap">
-<h1>لوحة إدارة منظومة المستقل العربي</h1>
-<small>الطلبات تُحفظ في قاعدة البيانات، ورابط الدفع يُضبط هنا مباشرة دون تعديل أي ملف.</small>
-<div class="card">
-  <label>رمز الإدارة: <input type="password" id="token" placeholder="أدخل الرمز" dir="ltr"></label>
-  <button id="login">دخول وتحديث</button>
-  <div class="msg" id="msg"></div>
-</div>
-<div class="card" id="settings" hidden>
-  <h3>رابط الدفع (Gumroad / Payhip / Sella)</h3>
-  <small>عند وضع رابط هنا تتحول أزرار «احصل على المنظومة» إلى رابط دفع مباشر، وإذا تُرك فارغاً تعمل نماذج الطلبات أدناه.</small><br><br>
-  <input type="url" id="payurl" placeholder="https://gumroad.com/l/..." dir="ltr" style="width:min(500px,90%)">
-  <button id="savepay">حفظ الرابط</button> <button class="sec" id="clearpay">تفعيل نموذج الطلبات</button>
-</div>
-<div class="card" id="ordersCard" hidden>
-  <h3>الطلبات المسجلة (<span id="count">0</span>)</h3>
-  <table><thead><tr><th>الرقم</th><th>الباقة</th><th>الاسم</th><th>البريد</th><th>ملاحظة</th><th>الحالة</th><th>التاريخ</th></tr></thead><tbody id="rows"></tbody></table>
-</div>
-</div><script>
-const API = '${FUNC}';
-const $ = id => document.getElementById(id);
-let T = '';
-async function call(payload){
-  const r = await fetch(API,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...payload,token:T})});
-  return r.json();
-}
-async function refresh(){
-  const d = await call({action:'admin',op:'get'});
-  if(!d.ok){ $('msg').textContent=d.error||'رمز غير صحيح'; return; }
-  $('settings').hidden=false; $('ordersCard').hidden=false;
-  $('payurl').value=d.payment_url||'';
-  const orders = Array.isArray(d.orders) ? d.orders : [];
-  $('count').textContent=String(orders.length);
-  const tbody = $('rows');
-  tbody.replaceChildren();
-  for (const o of orders) {
-    const tr = document.createElement('tr');
-    const values = [o.order_code, o.plan, o.buyer_name, o.buyer_email, o.note || '—', o.status, String(o.created_at || '').slice(0,10)];
-    values.forEach((value, index) => {
-      const td = document.createElement('td');
-      td.textContent = String(value ?? '');
-      if (index === 0 || index === 3) td.dir = 'ltr';
-      tr.appendChild(td);
-    });
-    tbody.appendChild(tr);
-  }
-  if (orders.length === 0) {
-    const tr = document.createElement('tr');
-    const td = document.createElement('td');
-    td.colSpan = 7;
-    td.textContent = 'لا توجد طلبات بعد';
-    tr.appendChild(td);
-    tbody.appendChild(tr);
-  }
-  $('msg').textContent='تم التحديث ✓';
-}
-$('login').onclick=()=>{T=$('token').value.trim();refresh()};
-$('savepay').onclick=async()=>{const d=await call({action:'admin',op:'set_payment',value:$('payurl').value.trim()});$('msg').textContent=d.ok?'تم حفظ رابط الدفع ✓':(d.error||'خطأ')};
-$('clearpay').onclick=async()=>{const d=await call({action:'admin',op:'set_payment',value:''});$('msg').textContent=d.ok?'تم تفعيل نموذج الطلبات ✓':(d.error||'خطأ');$('payurl').value=''};
-</script></body></html>`;
-}
-
 Deno.serve(async (req: Request) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: CORS });
   const url = new URL(req.url);
@@ -127,7 +52,7 @@ Deno.serve(async (req: Request) => {
     const asset = url.searchParams.get('asset');
     const page = url.searchParams.get('page');
 
-    if (page === 'admin') return html(adminPage());
+    if (page === 'admin') return new Response(null, { status: 302, headers: { Location: ADMIN_URL } });
 
     if (asset === 'settings') return json({ payment_url: await getPaymentUrl() });
 
@@ -153,12 +78,11 @@ Deno.serve(async (req: Request) => {
       const email = String(body.email || '').trim().slice(0, 180);
       const plan = ['basic', 'pro', 'full'].includes(body.plan) ? body.plan : 'pro';
       const note = String(body.note || '').trim().slice(0, 1000);
-      if (name.length < 2 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))
+      if (name.length < 2 || !/^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$/.test(email))
         return json({ error: 'الاسم أو البريد غير صحيح' }, 400);
       const code = 'FOS-' + Math.random().toString(36).slice(2, 8).toUpperCase();
       const ins = await fetch(`${dbUrl}/rest/v1/fos_orders`, {
-        method: 'POST',
-        headers: { ...headers, Prefer: 'return=representation' },
+        method: 'POST', headers: { ...headers, Prefer: 'return=representation' },
         body: JSON.stringify({ order_code: code, plan, buyer_name: name, buyer_email: email, note }),
       });
       if (!ins.ok) return json({ error: 'تعذّر حفظ الطلب' }, 500);
@@ -181,10 +105,9 @@ Deno.serve(async (req: Request) => {
       }
       if (op === 'set_payment') {
         const value = String(body.value || '').trim().slice(0, 500);
-        if (value && !/^https?:\/\//i.test(value)) return json({ error: 'رابط غير صالح' }, 400);
+        if (value && !/^https?:\\/\\//i.test(value)) return json({ error: 'رابط غير صالح' }, 400);
         const up = await fetch(`${dbUrl}/rest/v1/fos_settings?key=eq.payment_url`, {
-          method: 'PATCH',
-          headers,
+          method: 'PATCH', headers,
           body: JSON.stringify({ value, updated_at: new Date().toISOString() }),
         });
         if (!up.ok) return json({ error: 'تعذّر الحفظ' }, 500);
