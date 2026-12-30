@@ -132,8 +132,16 @@ Deno.serve(async (req: Request) => {
     const r = await fetch(BASE + 'index.html');
     if (!r.ok) return json({ error: 'Source unavailable', status: r.status }, 502);
     let pageHtml = await r.text();
+    // Rewrite ONLY href/src asset references. (Previously `content=` was
+    // included, which corrupted <meta name="viewport" content="..."> and
+    // description metas by prefixing them with the asset BASE URL.)
     pageHtml = pageHtml.replace(
-      /(\s(?:href|src|content)=")(?!https?:|#|mailto:|data:)([^"]+)"/g,
+      /(\s(?:href|src)=")(?!https?:|#|mailto:|data:)([^"]+)"/g,
+      (_m, p1, p2) => `${p1}${BASE}${p2}"`
+    );
+    // og:image is the only meta whose content is an asset URL: rewrite it specifically.
+    pageHtml = pageHtml.replace(
+      /(property="og:image" content=")(?!https?:)([^"]+)"/,
       (_m, p1, p2) => `${p1}${BASE}${p2}"`
     );
     const inlineConfig = `<script>window.STORE_CONFIG={API_URL:"${FUNC}",CONTACT_EMAIL:"hello@example.com",CURRENCY_LABEL:"$",PRICES:{basic:19,pro:39,full:69}};</script>`;
