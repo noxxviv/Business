@@ -53,21 +53,26 @@ async function getPaymentUrl(): Promise<string> {
 // header for IP-based limits and warn that the first X-Forwarded-For entry
 // is spoofable (Cloudflare appends to it, keeping client-sent values).
 // The last X-Forwarded-For entry is an internal hop that changes per
-// request, and Deno connInfo.remoteAddr only shows infrastructure
-// addresses. Therefore ONLY cf-connecting-ip is trusted here: if it is
+// request. Therefore ONLY cf-connecting-ip is trusted here: if it is
 // absent or unparseable, the request has no trustworthy IP and fails
 // closed (no order is created).
 //
 // Fingerprints are HMAC-SHA-256 hex of the normalized IP (full IPv4 /
 // IPv6 /64 prefix) under the Supabase secret FOS_RATE_HMAC_KEY. Raw IPs
-// are never stored. Counting is atomic in Postgres (advisory lock per
-// fingerprint inside fos_rate_limit_consume); limits: 5 accepted orders
-// per sliding hour and 20 per sliding 24h per fingerprint.
+// are never stored. Counting, quota recording and order creation are
+// atomic in ONE Postgres transaction (fos_create_order_consume_rate):
+// the quota is consumed only when the order row is created, and no order
+// is created over the limit. Limits: 5 accepted orders per sliding hour
+// and 20 per sliding 24h per fingerprint.
 
 function normalizeIp(raw: string): string | null {
   const ip = raw.trim();
   if (/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) {
-    return ip.split('.').every((o) => Number(o) <= 255) ? ip : null;
+    // Canonicalize: strip leading zeros so equivalent spellings
+    // (e.g. 001.002.003.004 and 1.2.3.4) yield ONE fingerprint.
+    const octets = ip.split('.').map((o) => Number(o));
+    if (!octets.every((o) => o <= 255)) return null;
+    return octets.join('.');
   }
   if (!ip.includes(':') || ip.includes('.')) return null;
   const halves = ip.split('::');
@@ -100,32 +105,47 @@ async function ipFingerprint(ip: string, secret: string): Promise<string> {
   return Array.from(new Uint8Array(sig)).map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-type RateResult = 'allowed' | 'limited' | 'unavailable';
+type CreateOutcome =
+  | { kind: 'created'; code: string }
+  | { kind: 'limited' }
+  | { kind: 'unavailable' };
 
-async function consumeRateLimit(req: Request): Promise<RateResult> {
+async function createOrderAtomic(
+  req: Request,
+  order: { plan: string; name: string; email: string; note: string }
+): Promise<CreateOutcome> {
   const secret = Deno.env.get('FOS_RATE_HMAC_KEY') || '';
-  if (!secret) return 'unavailable';
+  // Require a random secret of at least 32 BYTES; anything shorter (or
+  // missing) fails closed with no order created.
+  if (new TextEncoder().encode(secret).length < 32) return { kind: 'unavailable' };
   const ip = clientIp(req);
-  if (!ip) return 'unavailable';
+  if (!ip) return { kind: 'unavailable' };
   let hash: string;
   try {
     hash = await ipFingerprint(ip, secret);
   } catch (_) {
-    return 'unavailable';
+    return { kind: 'unavailable' };
   }
   const { url, headers } = db();
   try {
-    const r = await fetch(`${url}/rest/v1/rpc/fos_rate_limit_consume`, {
-      method: 'POST', headers, body: JSON.stringify({ p_ip_hash: hash }),
+    const r = await fetch(`${url}/rest/v1/rpc/fos_create_order_consume_rate`, {
+      method: 'POST', headers,
+      body: JSON.stringify({
+        p_ip_hash: hash, p_plan: order.plan,
+        p_buyer_name: order.name, p_buyer_email: order.email, p_note: order.note,
+      }),
       signal: AbortSignal.timeout(5000),
     });
-    if (!r.ok) return 'unavailable';
+    if (!r.ok) return { kind: 'unavailable' };
     const data = await r.json();
-    if (data === true) return 'allowed';
-    if (data === false) return 'limited';
-    return 'unavailable';
+    const row = Array.isArray(data) ? data[0] : null;
+    if (row?.status === 'created' && typeof row.order_code === 'string' && row.order_code) {
+      return { kind: 'created', code: row.order_code };
+    }
+    if (row?.status === 'limited') return { kind: 'limited' };
+    return { kind: 'unavailable' };
   } catch (_) {
-    return 'unavailable';
+    return { kind: 'unavailable' };
   }
 }
 
@@ -165,19 +185,14 @@ Deno.serve(async (req: Request) => {
       const note = String(body.note || '').trim().slice(0, 1000);
       if (name.length < 2 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))
         return json({ error: 'الاسم أو البريد غير صحيح' }, 400);
-      // Rate limit BEFORE creating any order row. Fail closed: if the
-      // check cannot be performed (no trustworthy IP, missing secret, or
-      // DB error), no order is created.
-      const rl = await consumeRateLimit(req);
-      if (rl === 'limited') return json({ error: 'طلبات كثيرة حالياً، يرجى المحاولة لاحقاً.' }, 429);
-      if (rl !== 'allowed') return json({ error: 'تعذر استقبال الطلب حالياً، يرجى المحاولة لاحقاً.' }, 503);
-      const code = 'FOS-' + Math.random().toString(36).slice(2, 8).toUpperCase();
-      const ins = await fetch(`${dbUrl}/rest/v1/fos_orders`, {
-        method: 'POST', headers: { ...headers, Prefer: 'return=representation' },
-        body: JSON.stringify({ order_code: code, plan, buyer_name: name, buyer_email: email, note }),
-      });
-      if (!ins.ok) return json({ error: 'تعذّر حفظ الطلب' }, 500);
-      return json({ ok: true, code });
+      // Rate check + quota record + order creation are one atomic
+      // Postgres transaction inside fos_create_order_consume_rate: the
+      // quota is consumed only if the order row is created, and no order
+      // is created over the limit. Any RPC failure fails closed (503).
+      const created = await createOrderAtomic(req, { plan, name, email, note });
+      if (created.kind === 'limited') return json({ error: 'طلبات كثيرة حالياً، يرجى المحاولة لاحقاً.' }, 429);
+      if (created.kind !== 'created') return json({ error: 'تعذر استقبال الطلب حالياً، يرجى المحاولة لاحقاً.' }, 503);
+      return json({ ok: true, code: created.code });
     }
 
     if (body.action === 'admin') {

@@ -1,4 +1,4 @@
-// Local handler tests for freelancer-os rate limiting.
+// Local handler tests for freelancer-os atomic order+rate-limit RPC.
 // Run from repo root:  node publish/rate-limit.handler.test.mjs
 // Stubs Deno + fetch, imports the real publish/edge-function.ts, and
 // invokes its captured handler with fake requests. No network, no Supabase.
@@ -9,7 +9,7 @@ const ENV = {
   SUPABASE_URL: 'https://db.test',
   SUPABASE_SERVICE_ROLE_KEY: 'test-service-key',
   FOS_ADMIN_TOKEN: 'test-admin-token',
-  FOS_RATE_HMAC_KEY: 'test-secret-key-for-hmac',
+  FOS_RATE_HMAC_KEY: 'test-secret-key-for-hmac-0123456789', // 36 bytes
 };
 let capturedHandler = null;
 globalThis.Deno = {
@@ -17,23 +17,18 @@ globalThis.Deno = {
   env: { get: (k) => (k in ENV ? ENV[k] : '') },
 };
 
-let rpcBehavior = 'true'; // 'true' | 'false' | '500' | 'throw' | 'garbage'
+let rpcBehavior = 'created'; // 'created' | 'limited' | '500' | 'throw' | 'garbage'
 let rpcCalls = [];
-let ordersInserted = 0;
 
 globalThis.fetch = async (url, init = {}) => {
   const u = String(url);
-  if (u.includes('/rest/v1/rpc/fos_rate_limit_consume')) {
+  if (u.includes('/rest/v1/rpc/fos_create_order_consume_rate')) {
     rpcCalls.push(JSON.parse(init.body));
     if (rpcBehavior === 'throw') throw new Error('network down');
     if (rpcBehavior === '500') return new Response('db error', { status: 500 });
-    if (rpcBehavior === 'false') return new Response('false', { status: 200, headers: { 'Content-Type': 'application/json' } });
-    if (rpcBehavior === 'garbage') return new Response('"unexpected"', { status: 200, headers: { 'Content-Type': 'application/json' } });
-    return new Response('true', { status: 200, headers: { 'Content-Type': 'application/json' } });
-  }
-  if (u.includes('/rest/v1/fos_orders') && init.method === 'POST') {
-    ordersInserted++;
-    return new Response(JSON.stringify([{ order_code: 'FOS-TEST01' }]), { status: 201, headers: { 'Content-Type': 'application/json' } });
+    if (rpcBehavior === 'garbage') return new Response(JSON.stringify([{ status: 'weird', order_code: null }]), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    if (rpcBehavior === 'limited') return new Response(JSON.stringify([{ status: 'limited', order_code: null }]), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    return new Response(JSON.stringify([{ status: 'created', order_code: 'FOS-TEST01' }]), { status: 200, headers: { 'Content-Type': 'application/json' } });
   }
   if (u.includes('/rest/v1/fos_settings')) {
     return new Response(JSON.stringify([{ value: '' }]), { status: 200, headers: { 'Content-Type': 'application/json' } });
@@ -44,57 +39,56 @@ globalThis.fetch = async (url, init = {}) => {
 await import('./edge-function.ts');
 if (!capturedHandler) { console.error('FAIL: handler not captured'); process.exit(1); }
 
-const hmac = (s) => createHmac('sha256', ENV.FOS_RATE_HMAC_KEY).update(s).digest('hex');
+const hmac = (s, key = ENV.FOS_RATE_HMAC_KEY) => createHmac('sha256', key).update(s).digest('hex');
 let pass = 0, fail = 0;
 function check(name, cond, extra = '') {
   if (cond) { pass++; console.log(`PASS ${name}`); }
   else { fail++; console.log(`FAIL ${name} ${extra}`); }
 }
-function reset() { rpcCalls = []; ordersInserted = 0; rpcBehavior = 'true'; }
-async function postOrder(headers) {
+function reset() { rpcCalls = []; rpcBehavior = 'created'; }
+async function postOrder(headers, body = { action: 'order', name: 'Probe Test', email: 'probe.s@degmail.com', plan: 'pro', note: 'test' }) {
   const req = new Request('https://fn.test/functions/v1/freelancer-os', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...headers },
-    body: JSON.stringify({ action: 'order', name: 'Probe Test', email: 'probe.s@degmail.com', plan: 'pro', note: 'test' }),
+    body: JSON.stringify(body),
   });
   return capturedHandler(req);
 }
 
-// T1 happy path + HMAC correctness
+// T1 created + payload correctness (fingerprint + all order fields in ONE rpc)
 reset();
 let res = await postOrder({ 'cf-connecting-ip': '203.0.113.7' });
 let body = await res.json();
-check('T1 allowed -> 200 ok', res.status === 200 && body.ok === true, `status=${res.status}`);
-check('T1 order inserted once', ordersInserted === 1);
+check('T1 created -> 200 ok+code', res.status === 200 && body.ok === true && body.code === 'FOS-TEST01', `status=${res.status} body=${JSON.stringify(body)}`);
 check('T1 fingerprint is HMAC-SHA256(ip)', rpcCalls[0]?.p_ip_hash === hmac('203.0.113.7'), JSON.stringify(rpcCalls));
+check('T1 order fields passed to RPC', rpcCalls[0]?.p_plan === 'pro' && rpcCalls[0]?.p_buyer_name === 'Probe Test' && rpcCalls[0]?.p_buyer_email === 'probe.s@degmail.com' && rpcCalls[0]?.p_note === 'test');
 
-// T2 limited -> 429, no insert, no leak
-reset(); rpcBehavior = 'false';
+// T2 limited -> 429 generic, no leak
+reset(); rpcBehavior = 'limited';
 res = await postOrder({ 'cf-connecting-ip': '203.0.113.7' });
 body = await res.json();
 check('T2 limited -> 429', res.status === 429, `status=${res.status}`);
-check('T2 no order created', ordersInserted === 0);
-check('T2 response leaks no hash/count', !JSON.stringify(body).includes(hmac('203.0.113.7')));
+check('T2 response leaks no hash', !JSON.stringify(body).includes(hmac('203.0.113.7')));
 
 // T3 RPC 500 -> fail closed 503
 reset(); rpcBehavior = '500';
 res = await postOrder({ 'cf-connecting-ip': '203.0.113.7' });
-check('T3 rpc 500 -> 503 fail-closed', res.status === 503 && ordersInserted === 0, `status=${res.status}`);
+check('T3 rpc 500 -> 503 fail-closed', res.status === 503, `status=${res.status}`);
 
 // T4 RPC throws -> 503
 reset(); rpcBehavior = 'throw';
 res = await postOrder({ 'cf-connecting-ip': '203.0.113.7' });
-check('T4 rpc throw -> 503 fail-closed', res.status === 503 && ordersInserted === 0, `status=${res.status}`);
+check('T4 rpc throw -> 503 fail-closed', res.status === 503, `status=${res.status}`);
 
 // T5 only spoofable XFF (no cf-connecting-ip) -> 503, RPC never called
 reset();
 res = await postOrder({ 'x-forwarded-for': '198.51.100.9' });
-check('T5 XFF alone untrusted -> 503', res.status === 503 && ordersInserted === 0 && rpcCalls.length === 0, `status=${res.status} rpc=${rpcCalls.length}`);
+check('T5 XFF alone untrusted -> 503', res.status === 503 && rpcCalls.length === 0, `status=${res.status} rpc=${rpcCalls.length}`);
 
 // T6 garbage cf value -> 503, RPC not called
 reset();
 res = await postOrder({ 'cf-connecting-ip': 'not-an-ip' });
-check('T6 garbage IP -> 503, no RPC', res.status === 503 && rpcCalls.length === 0 && ordersInserted === 0);
+check('T6 garbage IP -> 503, no RPC', res.status === 503 && rpcCalls.length === 0);
 
 // T7 IPv6 full form -> /64 bucket
 reset();
@@ -108,21 +102,15 @@ check('T8 IPv6 compressed -> /64 fingerprint', rpcCalls[0]?.p_ip_hash === hmac('
 
 // T9 missing HMAC secret -> 503 fail-closed
 reset();
-const saved = ENV.FOS_RATE_HMAC_KEY; delete ENV.FOS_RATE_HMAC_KEY;
+const savedKey = ENV.FOS_RATE_HMAC_KEY; delete ENV.FOS_RATE_HMAC_KEY;
 res = await postOrder({ 'cf-connecting-ip': '203.0.113.7' });
-ENV.FOS_RATE_HMAC_KEY = saved;
-check('T9 missing secret -> 503, no RPC', res.status === 503 && rpcCalls.length === 0 && ordersInserted === 0);
+ENV.FOS_RATE_HMAC_KEY = savedKey;
+check('T9 missing secret -> 503, no RPC', res.status === 503 && rpcCalls.length === 0);
 
 // T10 invalid email -> 400 BEFORE rate-limit RPC
 reset();
-{
-  const req = new Request('https://fn.test/functions/v1/freelancer-os', {
-    method: 'POST', headers: { 'Content-Type': 'application/json', 'cf-connecting-ip': '203.0.113.7' },
-    body: JSON.stringify({ action: 'order', name: 'Probe Test', email: 'bad-email', plan: 'pro' }),
-  });
-  res = await capturedHandler(req);
-  check('T10 invalid fields -> 400 before RPC', res.status === 400 && rpcCalls.length === 0 && ordersInserted === 0, `status=${res.status}`);
-}
+res = await postOrder({ 'cf-connecting-ip': '203.0.113.7' }, { action: 'order', name: 'Probe Test', email: 'bad-email', plan: 'pro' });
+check('T10 invalid fields -> 400 before RPC', res.status === 400 && rpcCalls.length === 0, `status=${res.status}`);
 
 // T11 settings endpoint unaffected
 reset();
@@ -136,7 +124,38 @@ reset();
 // T12 unexpected RPC payload -> fail closed
 reset(); rpcBehavior = 'garbage';
 res = await postOrder({ 'cf-connecting-ip': '203.0.113.7' });
-check('T12 unexpected RPC payload -> 503', res.status === 503 && ordersInserted === 0, `status=${res.status}`);
+check('T12 unexpected RPC payload -> 503', res.status === 503, `status=${res.status}`);
+
+// T13 IPv4 leading zeros canonicalized (001.002.003.004 == 1.2.3.4)
+reset();
+res = await postOrder({ 'cf-connecting-ip': '001.002.003.004' });
+const hashPadded = rpcCalls[0]?.p_ip_hash;
+check('T13 leading-zero IPv4 -> canonical fingerprint', hashPadded === hmac('1.2.3.4'), JSON.stringify(rpcCalls));
+reset();
+res = await postOrder({ 'cf-connecting-ip': '1.2.3.4' });
+check('T14 equivalent IPv4 spellings share fingerprint', rpcCalls[0]?.p_ip_hash === hashPadded);
+
+// T15 short secret (<32 bytes) -> 503, no RPC
+reset();
+ENV.FOS_RATE_HMAC_KEY = 'short-secret';
+res = await postOrder({ 'cf-connecting-ip': '203.0.113.7' });
+check('T15 short secret -> 503, no RPC', res.status === 503 && rpcCalls.length === 0, `bytes=${new TextEncoder().encode('short-secret').length}`);
+
+// T16 exactly 31-byte secret -> 503; T17 32-byte secret works
+reset();
+ENV.FOS_RATE_HMAC_KEY = 'x'.repeat(31);
+res = await postOrder({ 'cf-connecting-ip': '203.0.113.7' });
+check('T16 31-byte secret -> 503', res.status === 503 && rpcCalls.length === 0);
+reset();
+ENV.FOS_RATE_HMAC_KEY = 'x'.repeat(32);
+res = await postOrder({ 'cf-connecting-ip': '203.0.113.7' });
+check('T17 32-byte secret accepted', res.status === 200 && rpcCalls[0]?.p_ip_hash === hmac('203.0.113.7', 'x'.repeat(32)), `status=${res.status}`);
+ENV.FOS_RATE_HMAC_KEY = savedKey;
+
+// T18 octet out of range -> 503, no RPC
+reset();
+res = await postOrder({ 'cf-connecting-ip': '256.1.1.1' });
+check('T18 octet>255 -> 503, no RPC', res.status === 503 && rpcCalls.length === 0);
 
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);
