@@ -72,10 +72,10 @@ check('S4 quota not consumed on failure', (await rateCount(h6)) === rateBefore &
 const r6 = await create(h6, 'ok@b.co');
 check('S4 valid create after failure succeeds', r6.status === 'created' && (await rateCount(h6)) === rateBefore + 1);
 
-// S5 cleanup >72h on next call
-await db.query("insert into public.fos_rate_log(ip_hash, created_at) values ($1, now() - interval '73 hours')", [h5]);
+// S5 cleanup >48h on next call
+await db.query("insert into public.fos_rate_log(ip_hash, created_at) values ($1, now() - interval '49 hours')", [h5]);
 await create('9'.repeat(64));
-const oldRows = Number((await db.query("select count(*)::int c from public.fos_rate_log where created_at < now() - interval '72 hours'")).rows[0].c);
+const oldRows = Number((await db.query("select count(*)::int c from public.fos_rate_log where created_at < now() - interval '48 hours'")).rows[0].c);
 check('S5 expired rows cleaned', oldRows === 0, `old=${oldRows}`);
 
 // S6 malformed hash -> limited, nothing recorded
@@ -83,7 +83,7 @@ const o6 = await orders();
 const rBad = await create('short');
 check('S6 malformed hash -> limited, no rows', rBad.status === 'limited' && (await orders()) === o6 && (await rateCount('short')) === 0);
 
-// S7 cleanup function directly: deletes >72h only, returns deleted count
+// S7 cleanup function directly: deletes >48h only, returns deleted count
 const h7 = '7'.repeat(64);
 for (let i = 0; i < 2; i++) await db.query("insert into public.fos_rate_log(ip_hash, created_at) values ($1, now() - interval '49 hours')", [h7]);
 await db.query("insert into public.fos_rate_log(ip_hash, created_at) values ($1, now() - interval '47 hours')", [h7]);
@@ -96,7 +96,8 @@ check('S7 cleanup keeps <=48h rows', (await rateCount(h7)) === 2, `remaining=${a
 // creation phases (row created at offset phi after a cleanup run;
 // deleted at the first run where age > threshold). The old pairing
 // (daily run, 72h threshold) must breach 72h; the new pairing
-// (hourly run, 48h threshold) must guarantee <= 72h.
+// (hourly run, 48h threshold) must stay <= 72h when hourly runs
+// execute on schedule (scheduler outages are an ops gate, not math).
 function worstCaseRetention(intervalH, thresholdH) {
   let worst = 0;
   for (let phi = 0; phi < intervalH * 3600; phi += 30) {
@@ -109,7 +110,7 @@ function worstCaseRetention(intervalH, thresholdH) {
 const oldWorst = worstCaseRetention(24, 72);
 const newWorst = worstCaseRetention(1, 48);
 check('S8 old daily+72h breaches 72h (regression guard)', oldWorst > 72, `oldWorst=${oldWorst}`);
-check('S8 new hourly+48h guarantees <=72h', newWorst <= 72, `newWorst=${newWorst}`);
+check('S8 new hourly+48h bounds retention <=72h', newWorst <= 72, `newWorst=${newWorst}`);
 console.log(`   retention worst-case: old=${oldWorst.toFixed(2)}h new=${newWorst.toFixed(2)}h`);
 
 console.log(`\n${pass} passed, ${fail} failed`);

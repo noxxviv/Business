@@ -7,8 +7,9 @@
 --      public Supabase URL. Delete the echo function afterwards.
 --   2. Create Supabase secret FOS_RATE_HMAC_KEY (random, >= 32 bytes,
 --      e.g. openssl rand -hex 32). The owner creates it himself.
---   3. Apply this SQL, then verify the hourly cleanup job exists and
---      has run successfully (queries in TASKS.md).
+--   3. Apply this SQL, then verify the hourly cleanup job exists, has
+--      run successfully, and is covered by an ongoing staleness
+--      check/alert on its last successful run (queries in TASKS.md).
 --   4. Verify permissions: fos_rate_log has RLS on with no policies; both
 --      functions are executable by service_role only.
 --   5. Deploy the updated publish/edge-function.ts.
@@ -20,7 +21,7 @@
 --
 -- Design (single atomic transaction):
 --   * fos_create_order_consume_rate() performs, in ONE transaction:
---     per-fingerprint advisory lock -> opportunistic cleanup (>72h) ->
+--     per-fingerprint advisory lock -> opportunistic cleanup (>48h) ->
 --     sliding-window counts -> (over limit ? return 'limited' WITHOUT
 --     inserting anything : insert fos_orders row + rate row together).
 --   * The quota is therefore consumed ONLY when the order row is created;
@@ -34,13 +35,18 @@
 --   * Limits: 5 accepted per sliding 1 hour, 20 per sliding 24 hours.
 --   * Retention: fos_rate_log_cleanup() deletes rows OLDER than 48h.
 --     It runs opportunistically inside every RPC call AND hourly via
---     pg_cron job 'fos_rate_log_cleanup_hourly' (minute 7). Worst case
---     (row created just after a run): first deleted at the run where
---     its age exceeds 48h, i.e. at age < 49h -- comfortably within the
---     published <=72h ceiling even if orders stop arriving. (Pairing a
---     72h threshold with a daily run could reach ~96h; do not regress.)
---     If pg_cron is unavailable at deploy time, do NOT publish the
---     privacy claim until scheduled cleanup exists.
+--     pg_cron job 'fos_rate_log_cleanup_hourly' (minute 7). If the
+--     hourly job keeps running, the worst case (row created just
+--     after a run) is deletion at the first run where age exceeds
+--     48h, i.e. at age < 49h -- within the <=72h ceiling even if
+--     orders stop arriving. That bound assumes the scheduler keeps
+--     executing: a pg_cron outage longer than the ~23h safety margin
+--     can push actual retention past 72h, so a one-time check that
+--     the job exists is NOT a permanent guarantee. Do NOT publish an
+--     absolute <=72h privacy claim unless hourly scheduling is
+--     verified AND a staleness check/alert on the last successful
+--     run (with a manual-cleanup runbook) is in place. (Pairing a
+--     72h threshold with daily runs could reach ~96h; do not regress.)
 --   * RLS enabled with no policies; only service_role can reach the data
 --     or execute the function. anon/authenticated are revoked.
 
@@ -110,7 +116,8 @@ begin
   -- the recorded row use the post-wait time, never a stale pre-lock one.
   v_now := clock_timestamp();
 
-  -- Opportunistic cleanup (the guaranteed path is the daily cron job).
+  -- Opportunistic cleanup (the scheduled bound depends on the hourly
+  -- cron job; see the retention note in the header).
   perform public.fos_rate_log_cleanup();
 
   select count(*) into v_1h
@@ -166,16 +173,17 @@ revoke all on function public.fos_rate_log_cleanup() from public;
 revoke all on function public.fos_rate_log_cleanup() from anon, authenticated;
 grant execute on function public.fos_rate_log_cleanup() to service_role;
 
--- Daily scheduled cleanup: guarantees the <=72h retention ceiling even
--- when no orders arrive. Guarded so the migration still succeeds if
--- pg_cron is unavailable (then only opportunistic cleanup applies and
--- the privacy claim must not be published yet -- see header notes).
+-- Hourly scheduled cleanup: when it keeps running, it bounds retention
+-- below 49h even when no orders arrive. Guarded so the migration still
+-- succeeds if pg_cron is unavailable (then only opportunistic cleanup
+-- applies and the <=72h privacy claim must not be published until
+-- hourly scheduling plus staleness monitoring are verified).
 do $$
 begin
   create extension if not exists pg_cron;
   perform cron.unschedule(jobid) from cron.job where jobname = 'fos_rate_log_cleanup_hourly';
   perform cron.schedule('fos_rate_log_cleanup_hourly', '7 * * * *', 'select public.fos_rate_log_cleanup()');
 exception when others then
-  raise notice 'pg_cron unavailable, daily cleanup not scheduled: %', sqlerrm;
+  raise notice 'pg_cron unavailable, hourly cleanup not scheduled: %', sqlerrm;
 end;
 $$;
