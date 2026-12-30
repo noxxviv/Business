@@ -79,8 +79,29 @@ async function refresh(){
   if(!d.ok){ $('msg').textContent=d.error||'رمز غير صحيح'; return; }
   $('settings').hidden=false; $('ordersCard').hidden=false;
   $('payurl').value=d.payment_url||'';
-  $('count').textContent=d.orders.length;
-  $('rows').innerHTML=d.orders.map(o=>'<tr><td dir="ltr">'+o.order_code+'</td><td>'+o.plan+'</td><td>'+o.buyer_name+'</td><td dir="ltr">'+o.buyer_email+'</td><td>'+(o.note||'—')+'</td><td>'+o.status+'</td><td>'+String(o.created_at).slice(0,10)+'</td></tr>').join('')||'<tr><td colspan="7">لا توجد طلبات بعد</td></tr>';
+  const orders = Array.isArray(d.orders) ? d.orders : [];
+  $('count').textContent=String(orders.length);
+  const tbody = $('rows');
+  tbody.replaceChildren();
+  for (const o of orders) {
+    const tr = document.createElement('tr');
+    const values = [o.order_code, o.plan, o.buyer_name, o.buyer_email, o.note || '—', o.status, String(o.created_at || '').slice(0,10)];
+    values.forEach((value, index) => {
+      const td = document.createElement('td');
+      td.textContent = String(value ?? '');
+      if (index === 0 || index === 3) td.dir = 'ltr';
+      tr.appendChild(td);
+    });
+    tbody.appendChild(tr);
+  }
+  if (orders.length === 0) {
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = 7;
+    td.textContent = 'لا توجد طلبات بعد';
+    tr.appendChild(td);
+    tbody.appendChild(tr);
+  }
   $('msg').textContent='تم التحديث ✓';
 }
 $('login').onclick=()=>{T=$('token').value.trim();refresh()};
