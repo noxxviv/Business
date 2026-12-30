@@ -69,7 +69,7 @@
       });
       const d = await r.json();
       if (!r.ok || !d.ok) throw new Error(d.error || 'تعذّر إرسال الطلب');
-      status.textContent = 'تم تسجيل طلبك رقم ' + d.code + ' ✓ سنتواصل معك على بريدك خلال 24 ساعة.';
+      status.textContent = 'تم تسجيل طلبك رقم ' + d.code + ' ✓ سنراجع طلبك ونتواصل معك على بريدك لإتمام الشراء.';
       orderForm.reset();
     } catch (err) {
       status.textContent = 'تعذّر إرسال الطلب: ' + err.message + ' — يرجى المحاولة لاحقاً.';
