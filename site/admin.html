@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>لوحة إدارة منظومة المستقل العربي</title>
+<style>
+body{font-family:Tahoma,'Segoe UI',sans-serif;background:#f8fafc;color:#1e293b;margin:0;padding:24px}
+.wrap{max-width:1000px;margin:auto}h1{color:#14213d;font-size:24px}
+.card{background:#fff;border:1px solid #e2e8f0;border-radius:14px;padding:20px;margin:16px 0}
+input,select{padding:10px;border:1px solid #cbd5e1;border-radius:8px;font-family:inherit;font-size:14px}
+button{background:#0f766e;color:#fff;border:0;border-radius:8px;padding:10px 18px;font-weight:700;cursor:pointer;font-family:inherit}
+button.sec{background:#475569}table{width:100%;border-collapse:collapse;font-size:13px;margin-top:12px}
+th,td{border-bottom:1px solid #e2e8f0;padding:9px;text-align:right}th{background:#0f766e;color:#fff}
+small{color:#64748b}.msg{color:#0f766e;font-weight:700;min-height:20px;margin-top:8px}
+</style>
+</head>
+<body>
+<div class="wrap">
+<h1>لوحة إدارة منظومة المستقل العربي</h1>
+<small>الطلبات تُحفظ في قاعدة البيانات، ورابط الدفع يُضبط هنا مباشرة دون تعديل أي ملف.</small>
+<div class="card">
+  <label>رمز الإدارة: <input type="password" id="token" placeholder="أدخل الرمز" dir="ltr"></label>
+  <button id="login">دخول وتحديث</button>
+  <div class="msg" id="msg"></div>
+</div>
+<div class="card" id="settings" hidden>
+  <h3>رابط الدفع (Gumroad / Payhip / Sella)</h3>
+  <small>عند وضع رابط هنا تتحول أزرار «احصل على المنظومة» إلى رابط دفع مباشر، وإذا تُرك فارغاً تعمل نماذج الطلبات أدناه.</small><br><br>
+  <input type="url" id="payurl" placeholder="https://gumroad.com/l/..." dir="ltr" style="width:min(500px,90%)">
+  <button id="savepay">حفظ الرابط</button> <button class="sec" id="clearpay">تفعيل نموذج الطلبات</button>
+</div>
+<div class="card" id="ordersCard" hidden>
+  <h3>الطلبات المسجلة (<span id="count">0</span>)</h3>
+  <table><thead><tr><th>الرقم</th><th>الباقة</th><th>الاسم</th><th>البريد</th><th>ملاحظة</th><th>الحالة</th><th>التاريخ</th></tr></thead><tbody id="rows"></tbody></table>
+</div>
+</div>
+<script>
+const API = 'https://ncgpyqstrnyljthfawbs.supabase.co/functions/v1/freelancer-os';
+const $ = id => document.getElementById(id);
+let T = '';
+async function call(payload){
+  const r = await fetch(API,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...payload,token:T})});
+  return r.json();
+}
+async function refresh(){
+  const d = await call({action:'admin',op:'get'});
+  if(!d.ok){ $('msg').textContent=d.error||'رمز غير صحيح'; return; }
+  $('settings').hidden=false; $('ordersCard').hidden=false;
+  $('payurl').value=d.payment_url||'';
+  const orders = Array.isArray(d.orders) ? d.orders : [];
+  $('count').textContent=String(orders.length);
+  const tbody = $('rows');
+  tbody.replaceChildren();
+  for (const o of orders) {
+    const tr = document.createElement('tr');
+    const values = [o.order_code, o.plan, o.buyer_name, o.buyer_email, o.note || '—', o.status, String(o.created_at || '').slice(0,10)];
+    values.forEach((value, index) => {
+      const td = document.createElement('td');
+      td.textContent = String(value ?? '');
+      if (index === 0 || index === 3) td.dir = 'ltr';
+      tr.appendChild(td);
+    });
+    tbody.appendChild(tr);
+  }
+  if (orders.length === 0) {
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = 7;
+    td.textContent = 'لا توجد طلبات بعد';
+    tr.appendChild(td);
+    tbody.appendChild(tr);
+  }
+  $('msg').textContent='تم التحديث ✓';
+}
+$('login').onclick=()=>{T=$('token').value.trim();refresh()};
+$('savepay').onclick=async()=>{const d=await call({action:'admin',op:'set_payment',value:$('payurl').value.trim()});$('msg').textContent=d.ok?'تم حفظ رابط الدفع ✓':(d.error||'خطأ')};
+$('clearpay').onclick=async()=>{const d=await call({action:'admin',op:'set_payment',value:''});$('msg').textContent=d.ok?'تم تفعيل نموذج الطلبات ✓':(d.error||'خطأ');$('payurl').value=''};
+</script>
+</body>
+</html>

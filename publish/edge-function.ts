@@ -1,7 +1,16 @@
 // Supabase Edge Function: freelancer-os
-// Public storefront + order capture + admin panel. No external npm imports.
+// API backend (orders/settings/admin) + root redirect to the statically
+// hosted storefront page. No external npm imports.
+//
+// Why redirect? The Supabase gateway rewrites any text/html (or xhtml)
+// response to text/plain — verified with probe variants (JSON/CSS pass
+// through, HTML never does). Browsers therefore show edge-served HTML as
+// source text with Latin-1-garbled Arabic. So the storefront page is
+// served as static files from raw.githack (real text/html; charset=utf-8)
+// at a pinned commit, and this function 302-redirects the root URL there,
+// while remaining the API backend via FUNC below.
 
-const BASE = 'https://raw.githubusercontent.com/noxxviv/Business/be536fde415c17e01bd51a08e7b82a75def85a6a/site/';
+const PAGE_URL = 'https://raw.githack.com/noxxviv/Business/206b4668ca144b5b8578926a56ffef55edead53c/site/index.html';
 const FUNC = 'https://ncgpyqstrnyljthfawbs.supabase.co/functions/v1/freelancer-os';
 
 const CORS: Record<string, string> = {
@@ -128,25 +137,10 @@ Deno.serve(async (req: Request) => {
       return json({ ok: r.ok, db: r.ok, status: r.status, storefront: true });
     }
 
-    // Serve the storefront from pinned GitHub commit, rewriting relative asset links
-    const r = await fetch(BASE + 'index.html');
-    if (!r.ok) return json({ error: 'Source unavailable', status: r.status }, 502);
-    let pageHtml = await r.text();
-    // Rewrite ONLY href/src asset references. (Previously `content=` was
-    // included, which corrupted <meta name="viewport" content="..."> and
-    // description metas by prefixing them with the asset BASE URL.)
-    pageHtml = pageHtml.replace(
-      /(\s(?:href|src)=")(?!https?:|#|mailto:|data:)([^"]+)"/g,
-      (_m, p1, p2) => `${p1}${BASE}${p2}"`
-    );
-    // og:image is the only meta whose content is an asset URL: rewrite it specifically.
-    pageHtml = pageHtml.replace(
-      /(property="og:image" content=")(?!https?:)([^"]+)"/,
-      (_m, p1, p2) => `${p1}${BASE}${p2}"`
-    );
-    const inlineConfig = `<script>window.STORE_CONFIG={API_URL:"${FUNC}",CONTACT_EMAIL:"hello@example.com",CURRENCY_LABEL:"$",PRICES:{basic:19,pro:39,full:69}};</script>`;
-    pageHtml = pageHtml.replace('<script src="' + BASE + 'config.js"></script>', inlineConfig);
-    return html(pageHtml);
+    // Storefront root: redirect to the statically hosted page (see PAGE_URL).
+    // The gateway passes 302 + Location through intact (probe-verified),
+    // while any HTML body would be forced to text/plain (see top comment).
+    return new Response(null, { status: 302, headers: { Location: PAGE_URL } });
   }
 
   if (req.method === 'POST') {
