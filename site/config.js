@@ -7,7 +7,7 @@
  */
 window.STORE_CONFIG = {
   API_URL: 'https://ncgpyqstrnyljthfawbs.supabase.co/functions/v1/freelancer-os',
-  CONTACT_EMAIL: 'hello@example.com',
+  CONTACT_EMAIL: 'ilyasshwqy@gmail.com',
   CURRENCY_LABEL: '$',
   PRICES: { basic: 19, pro: 39, full: 69 }
 };
