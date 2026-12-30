@@ -44,6 +44,91 @@ async function getPaymentUrl(): Promise<string> {
   return rows?.[0]?.value || '';
 }
 
+// --- Rate limiting (order endpoint only) ---
+// Client-IP source determination (researched 2026-12-31; evidence in TASKS.md):
+// Supabase hosted Edge Functions sit behind Cloudflare. The header
+// cf-connecting-ip is set by Cloudflare from the real TCP connection and a
+// client-supplied value is overwritten by the edge, so it is NOT controlled
+// by the caller. Supabase's own docs now recommend reading exactly this
+// header for IP-based limits and warn that the first X-Forwarded-For entry
+// is spoofable (Cloudflare appends to it, keeping client-sent values).
+// The last X-Forwarded-For entry is an internal hop that changes per
+// request, and Deno connInfo.remoteAddr only shows infrastructure
+// addresses. Therefore ONLY cf-connecting-ip is trusted here: if it is
+// absent or unparseable, the request has no trustworthy IP and fails
+// closed (no order is created).
+//
+// Fingerprints are HMAC-SHA-256 hex of the normalized IP (full IPv4 /
+// IPv6 /64 prefix) under the Supabase secret FOS_RATE_HMAC_KEY. Raw IPs
+// are never stored. Counting is atomic in Postgres (advisory lock per
+// fingerprint inside fos_rate_limit_consume); limits: 5 accepted orders
+// per sliding hour and 20 per sliding 24h per fingerprint.
+
+function normalizeIp(raw: string): string | null {
+  const ip = raw.trim();
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) {
+    return ip.split('.').every((o) => Number(o) <= 255) ? ip : null;
+  }
+  if (!ip.includes(':') || ip.includes('.')) return null;
+  const halves = ip.split('::');
+  if (halves.length > 2) return null;
+  const parse = (txt: string): string[] => (txt === '' ? [] : txt.split(':'));
+  let groups = parse(halves[0]);
+  if (halves.length === 2) {
+    const tail = parse(halves[1]);
+    const missing = 8 - (groups.length + tail.length);
+    if (missing < 1) return null;
+    groups = [...groups, ...Array(missing).fill('0'), ...tail];
+  }
+  if (groups.length !== 8) return null;
+  for (const g of groups) if (!/^[0-9a-fA-F]{1,4}$/.test(g)) return null;
+  return groups.slice(0, 4).map((g) => g.toLowerCase().padStart(4, '0')).join(':') + '::/64';
+}
+
+function clientIp(req: Request): string | null {
+  const cf = req.headers.get('cf-connecting-ip');
+  if (!cf) return null;
+  return normalizeIp(cf);
+}
+
+async function ipFingerprint(ip: string, secret: string): Promise<string> {
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    'raw', enc.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']
+  );
+  const sig = await crypto.subtle.sign('HMAC', key, enc.encode(ip));
+  return Array.from(new Uint8Array(sig)).map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+type RateResult = 'allowed' | 'limited' | 'unavailable';
+
+async function consumeRateLimit(req: Request): Promise<RateResult> {
+  const secret = Deno.env.get('FOS_RATE_HMAC_KEY') || '';
+  if (!secret) return 'unavailable';
+  const ip = clientIp(req);
+  if (!ip) return 'unavailable';
+  let hash: string;
+  try {
+    hash = await ipFingerprint(ip, secret);
+  } catch (_) {
+    return 'unavailable';
+  }
+  const { url, headers } = db();
+  try {
+    const r = await fetch(`${url}/rest/v1/rpc/fos_rate_limit_consume`, {
+      method: 'POST', headers, body: JSON.stringify({ p_ip_hash: hash }),
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!r.ok) return 'unavailable';
+    const data = await r.json();
+    if (data === true) return 'allowed';
+    if (data === false) return 'limited';
+    return 'unavailable';
+  } catch (_) {
+    return 'unavailable';
+  }
+}
+
 Deno.serve(async (req: Request) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: CORS });
   const url = new URL(req.url);
@@ -80,6 +165,12 @@ Deno.serve(async (req: Request) => {
       const note = String(body.note || '').trim().slice(0, 1000);
       if (name.length < 2 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email))
         return json({ error: 'الاسم أو البريد غير صحيح' }, 400);
+      // Rate limit BEFORE creating any order row. Fail closed: if the
+      // check cannot be performed (no trustworthy IP, missing secret, or
+      // DB error), no order is created.
+      const rl = await consumeRateLimit(req);
+      if (rl === 'limited') return json({ error: 'طلبات كثيرة حالياً، يرجى المحاولة لاحقاً.' }, 429);
+      if (rl !== 'allowed') return json({ error: 'تعذر استقبال الطلب حالياً، يرجى المحاولة لاحقاً.' }, 503);
       const code = 'FOS-' + Math.random().toString(36).slice(2, 8).toUpperCase();
       const ins = await fetch(`${dbUrl}/rest/v1/fos_orders`, {
         method: 'POST', headers: { ...headers, Prefer: 'return=representation' },
