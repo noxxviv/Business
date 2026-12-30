@@ -17,7 +17,7 @@ const json = (data: unknown, status = 200) =>
 const html = (body: string, status = 200) =>
   new Response(body, {
     status,
-    headers: { ...CORS, 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'public, max-age=300' },
+    headers: { ...CORS, 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store, max-age=0' },
   });
 
 function db() {
@@ -159,7 +159,7 @@ Deno.serve(async (req: Request) => {
         headers: { ...headers, Prefer: 'return=representation' },
         body: JSON.stringify({ order_code: code, plan, buyer_name: name, buyer_email: email, note }),
       });
-      if (!ins.ok) return json({ error: 'تعذّر حفظ الطلب', detail: await ins.text() }, 500);
+      if (!ins.ok) return json({ error: 'تعذّر حفظ الطلب' }, 500);
       return json({ ok: true, code });
     }
 
