@@ -7,9 +7,11 @@
 --      public Supabase URL. Delete the echo function afterwards.
 --   2. Create Supabase secret FOS_RATE_HMAC_KEY (random, >= 32 bytes,
 --      e.g. openssl rand -hex 32). The owner creates it himself.
---   3. Apply this SQL, then verify the hourly cleanup job exists, has
---      run successfully, and is covered by an ongoing staleness
---      check/alert on its last successful run (queries in TASKS.md).
+--   3. Apply this SQL, then verify the hourly cleanup job exists and
+--      has run successfully (queries in TASKS.md). The public privacy
+--      wording is conditional on that scheduled cleanup running
+--      normally; keep it conditional unless real monitoring/alerting
+--      with a tested response procedure is implemented and verified.
 --   4. Verify permissions: fos_rate_log has RLS on with no policies; both
 --      functions are executable by service_role only.
 --   5. Deploy the updated publish/edge-function.ts.
@@ -42,10 +44,10 @@
 --     orders stop arriving. That bound assumes the scheduler keeps
 --     executing: a pg_cron outage longer than the ~23h safety margin
 --     can push actual retention past 72h, so a one-time check that
---     the job exists is NOT a permanent guarantee. Do NOT publish an
---     absolute <=72h privacy claim unless hourly scheduling is
---     verified AND a staleness check/alert on the last successful
---     run (with a manual-cleanup runbook) is in place. (Pairing a
+--     the job exists is NOT a permanent guarantee. The privacy text
+--     therefore uses conditional wording; do NOT restore an absolute
+--     <=72h claim unless real monitoring/alerting with a tested
+--     response procedure is implemented and verified. (Pairing a
 --     72h threshold with daily runs could reach ~96h; do not regress.)
 --   * RLS enabled with no policies; only service_role can reach the data
 --     or execute the function. anon/authenticated are revoked.
@@ -176,8 +178,8 @@ grant execute on function public.fos_rate_log_cleanup() to service_role;
 -- Hourly scheduled cleanup: when it keeps running, it bounds retention
 -- below 49h even when no orders arrive. Guarded so the migration still
 -- succeeds if pg_cron is unavailable (then only opportunistic cleanup
--- applies and the <=72h privacy claim must not be published until
--- hourly scheduling plus staleness monitoring are verified).
+-- applies and the privacy text must keep its conditional wording;
+-- an absolute <=72h claim requires verified monitoring/response).
 do $$
 begin
   create extension if not exists pg_cron;
