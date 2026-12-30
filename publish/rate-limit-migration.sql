@@ -31,8 +31,12 @@
 --     (full IPv4 / IPv6 /64 prefix), keyed by FOS_RATE_HMAC_KEY.
 --     Raw IP addresses are never stored.
 --   * Limits: 5 accepted per sliding 1 hour, 20 per sliding 24 hours.
---   * Retention: opportunistic cleanup on each call deletes rows older
---     than 72 hours.
+--   * Retention: fos_rate_log_cleanup() deletes rows older than 72
+--     hours; it runs opportunistically inside every RPC call AND daily
+--     via pg_cron job 'fos_rate_log_cleanup_daily' (03:17 UTC), so the
+--     72h ceiling holds even if orders stop arriving. If pg_cron is
+--     unavailable at deploy time, do NOT publish the privacy claim
+--     until scheduled cleanup exists.
 --   * RLS enabled with no policies; only service_role can reach the data
 --     or execute the function. anon/authenticated are revoked.
 
@@ -52,6 +56,22 @@ create index if not exists fos_rate_log_created_idx
 
 alter table public.fos_rate_log enable row level security;
 
+create or replace function public.fos_rate_log_cleanup()
+returns bigint
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_deleted bigint;
+begin
+  delete from public.fos_rate_log
+  where created_at < clock_timestamp() - interval '72 hours';
+  get diagnostics v_deleted = row_count;
+  return v_deleted;
+end;
+$$;
+
 create or replace function public.fos_create_order_consume_rate(
   p_ip_hash text,
   p_plan text,
@@ -65,7 +85,7 @@ security definer
 set search_path = ''
 as $$
 declare
-  v_now timestamptz := clock_timestamp();
+  v_now timestamptz;
   v_1h integer;
   v_24h integer;
   v_chars text := '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ';
@@ -82,9 +102,12 @@ begin
   -- Serialize per fingerprint for the duration of this transaction.
   perform pg_advisory_xact_lock(hashtextextended(p_ip_hash, 0));
 
-  -- Opportunistic cleanup of expired measurement rows.
-  delete from public.fos_rate_log
-  where created_at < v_now - interval '72 hours';
+  -- Timestamp AFTER acquiring the lock: both the counting decision and
+  -- the recorded row use the post-wait time, never a stale pre-lock one.
+  v_now := clock_timestamp();
+
+  -- Opportunistic cleanup (the guaranteed path is the daily cron job).
+  perform public.fos_rate_log_cleanup();
 
   select count(*) into v_1h
   from public.fos_rate_log
@@ -134,3 +157,21 @@ $$;
 revoke all on function public.fos_create_order_consume_rate(text, text, text, text, text) from public;
 revoke all on function public.fos_create_order_consume_rate(text, text, text, text, text) from anon, authenticated;
 grant execute on function public.fos_create_order_consume_rate(text, text, text, text, text) to service_role;
+
+revoke all on function public.fos_rate_log_cleanup() from public;
+revoke all on function public.fos_rate_log_cleanup() from anon, authenticated;
+grant execute on function public.fos_rate_log_cleanup() to service_role;
+
+-- Daily scheduled cleanup: guarantees the <=72h retention ceiling even
+-- when no orders arrive. Guarded so the migration still succeeds if
+-- pg_cron is unavailable (then only opportunistic cleanup applies and
+-- the privacy claim must not be published yet -- see header notes).
+do $$
+begin
+  create extension if not exists pg_cron;
+  perform cron.unschedule(jobid) from cron.job where jobname = 'fos_rate_log_cleanup_daily';
+  perform cron.schedule('fos_rate_log_cleanup_daily', '17 3 * * *', 'select public.fos_rate_log_cleanup()');
+exception when others then
+  raise notice 'pg_cron unavailable, daily cleanup not scheduled: %', sqlerrm;
+end;
+$$;

@@ -1,13 +1,16 @@
 // SQL tests for publish/rate-limit-migration.sql (atomic order+rate RPC).
-// Requires @electric-sql/pglite. Run:
-//   mkdir -p /tmp/rltest && cd /tmp/rltest && npm init -y && npm i @electric-sql/pglite
-//   cp <repo>/publish/rate-limit.sql.test.mjs . && node rate-limit.sql.test.mjs
-// Uses a local mirror of fos_orders (buyer_email NOT NULL to force failures).
+// Run from a normal repo checkout:
+//   npm i --no-save @electric-sql/pglite   # at repo root (node_modules is gitignored)
+//   node publish/rate-limit.sql.test.mjs
+// The migration path resolves relative to this file (import.meta.url);
+// RL_MIGRATION env var can override it. Uses a local mirror of fos_orders
+// (buyer_email NOT NULL to force failures).
 
 import { PGlite } from '@electric-sql/pglite';
 import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 
-const MIGRATION = process.env.RL_MIGRATION || '/home/user/Business/publish/rate-limit-migration.sql';
+const MIGRATION = process.env.RL_MIGRATION || fileURLToPath(new URL('./rate-limit-migration.sql', import.meta.url));
 const db = new PGlite();
 for (const r of ['anon', 'authenticated', 'service_role']) {
   try { await db.exec(`create role ${r} nologin;`); } catch (e) { /* exists */ }
@@ -79,6 +82,14 @@ check('S5 expired rows cleaned', oldRows === 0, `old=${oldRows}`);
 const o6 = await orders();
 const rBad = await create('short');
 check('S6 malformed hash -> limited, no rows', rBad.status === 'limited' && (await orders()) === o6 && (await rateCount('short')) === 0);
+
+// S7 cleanup function directly: deletes >72h only, returns deleted count
+const h7 = '7'.repeat(64);
+for (let i = 0; i < 2; i++) await db.query("insert into public.fos_rate_log(ip_hash, created_at) values ($1, now() - interval '80 hours')", [h7]);
+await db.query("insert into public.fos_rate_log(ip_hash, created_at) values ($1, now() - interval '71 hours')", [h7]);
+const deleted = Number((await db.query('select public.fos_rate_log_cleanup() as d')).rows[0].d);
+check('S7 cleanup() returns deleted count == 2', deleted === 2, `deleted=${deleted}`);
+check('S7 cleanup keeps <=72h rows', (await rateCount(h7)) === 1, `remaining=${await rateCount(h7)}`);
 
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);
