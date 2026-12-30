@@ -85,11 +85,32 @@ check('S6 malformed hash -> limited, no rows', rBad.status === 'limited' && (awa
 
 // S7 cleanup function directly: deletes >72h only, returns deleted count
 const h7 = '7'.repeat(64);
-for (let i = 0; i < 2; i++) await db.query("insert into public.fos_rate_log(ip_hash, created_at) values ($1, now() - interval '80 hours')", [h7]);
-await db.query("insert into public.fos_rate_log(ip_hash, created_at) values ($1, now() - interval '71 hours')", [h7]);
+for (let i = 0; i < 2; i++) await db.query("insert into public.fos_rate_log(ip_hash, created_at) values ($1, now() - interval '49 hours')", [h7]);
+await db.query("insert into public.fos_rate_log(ip_hash, created_at) values ($1, now() - interval '47 hours')", [h7]);
+await db.query("insert into public.fos_rate_log(ip_hash, created_at) values ($1, now() - interval '10 minutes')", [h7]);
 const deleted = Number((await db.query('select public.fos_rate_log_cleanup() as d')).rows[0].d);
-check('S7 cleanup() returns deleted count == 2', deleted === 2, `deleted=${deleted}`);
-check('S7 cleanup keeps <=72h rows', (await rateCount(h7)) === 1, `remaining=${await rateCount(h7)}`);
+check('S7 cleanup() deletes only >48h, returns 2', deleted === 2, `deleted=${deleted}`);
+check('S7 cleanup keeps <=48h rows', (await rateCount(h7)) === 2, `remaining=${await rateCount(h7)}`);
+
+// S8 retention arithmetic proof: worst-case age at deletion over all
+// creation phases (row created at offset phi after a cleanup run;
+// deleted at the first run where age > threshold). The old pairing
+// (daily run, 72h threshold) must breach 72h; the new pairing
+// (hourly run, 48h threshold) must guarantee <= 72h.
+function worstCaseRetention(intervalH, thresholdH) {
+  let worst = 0;
+  for (let phi = 0; phi < intervalH * 3600; phi += 30) {
+    let age = phi / 3600;
+    while (age <= thresholdH) age += intervalH;
+    if (age > worst) worst = age;
+  }
+  return worst;
+}
+const oldWorst = worstCaseRetention(24, 72);
+const newWorst = worstCaseRetention(1, 48);
+check('S8 old daily+72h breaches 72h (regression guard)', oldWorst > 72, `oldWorst=${oldWorst}`);
+check('S8 new hourly+48h guarantees <=72h', newWorst <= 72, `newWorst=${newWorst}`);
+console.log(`   retention worst-case: old=${oldWorst.toFixed(2)}h new=${newWorst.toFixed(2)}h`);
 
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

@@ -7,7 +7,8 @@
 --      public Supabase URL. Delete the echo function afterwards.
 --   2. Create Supabase secret FOS_RATE_HMAC_KEY (random, >= 32 bytes,
 --      e.g. openssl rand -hex 32). The owner creates it himself.
---   3. Apply this SQL to the project database.
+--   3. Apply this SQL, then verify the hourly cleanup job exists and
+--      has run successfully (queries in TASKS.md).
 --   4. Verify permissions: fos_rate_log has RLS on with no policies; both
 --      functions are executable by service_role only.
 --   5. Deploy the updated publish/edge-function.ts.
@@ -31,12 +32,15 @@
 --     (full IPv4 / IPv6 /64 prefix), keyed by FOS_RATE_HMAC_KEY.
 --     Raw IP addresses are never stored.
 --   * Limits: 5 accepted per sliding 1 hour, 20 per sliding 24 hours.
---   * Retention: fos_rate_log_cleanup() deletes rows older than 72
---     hours; it runs opportunistically inside every RPC call AND daily
---     via pg_cron job 'fos_rate_log_cleanup_daily' (03:17 UTC), so the
---     72h ceiling holds even if orders stop arriving. If pg_cron is
---     unavailable at deploy time, do NOT publish the privacy claim
---     until scheduled cleanup exists.
+--   * Retention: fos_rate_log_cleanup() deletes rows OLDER than 48h.
+--     It runs opportunistically inside every RPC call AND hourly via
+--     pg_cron job 'fos_rate_log_cleanup_hourly' (minute 7). Worst case
+--     (row created just after a run): first deleted at the run where
+--     its age exceeds 48h, i.e. at age < 49h -- comfortably within the
+--     published <=72h ceiling even if orders stop arriving. (Pairing a
+--     72h threshold with a daily run could reach ~96h; do not regress.)
+--     If pg_cron is unavailable at deploy time, do NOT publish the
+--     privacy claim until scheduled cleanup exists.
 --   * RLS enabled with no policies; only service_role can reach the data
 --     or execute the function. anon/authenticated are revoked.
 
@@ -66,7 +70,7 @@ declare
   v_deleted bigint;
 begin
   delete from public.fos_rate_log
-  where created_at < clock_timestamp() - interval '72 hours';
+  where created_at < clock_timestamp() - interval '48 hours';
   get diagnostics v_deleted = row_count;
   return v_deleted;
 end;
@@ -169,8 +173,8 @@ grant execute on function public.fos_rate_log_cleanup() to service_role;
 do $$
 begin
   create extension if not exists pg_cron;
-  perform cron.unschedule(jobid) from cron.job where jobname = 'fos_rate_log_cleanup_daily';
-  perform cron.schedule('fos_rate_log_cleanup_daily', '17 3 * * *', 'select public.fos_rate_log_cleanup()');
+  perform cron.unschedule(jobid) from cron.job where jobname = 'fos_rate_log_cleanup_hourly';
+  perform cron.schedule('fos_rate_log_cleanup_hourly', '7 * * * *', 'select public.fos_rate_log_cleanup()');
 exception when others then
   raise notice 'pg_cron unavailable, daily cleanup not scheduled: %', sqlerrm;
 end;
