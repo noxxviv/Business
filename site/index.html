@@ -7,8 +7,8 @@
   <meta name="description" content="حقيبة أعمال رقمية متكاملة للمستقل العرب: حاسبة تسعير وعقود وفواتير وإدارة عملاء و100 برومبت ذكاء اصطناعي. تسليم فوري.">
   <meta property="og:title" content="منظومة المستقل العربي — Freelancer OS">
   <meta property="og:description" content="سعّر بثقة، ووقع عقداً يحميك، واحصّل فواتيرك في موعدها. نظام أعمال جاهز للمستقل العربي.">
-  <meta property="og:image" content="assets/hero-cover.png">
-  <link rel="preload" href="assets/Amiri-Regular.ttf" as="font" type="font/ttf" crossorigin>
+  <meta property="og:image" content="assets/hero-cover.jpg">
+  <link rel="preload" href="assets/tajawal-400.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
@@ -47,7 +47,7 @@
           </div>
         </div>
         <div class="hero-visual">
-          <img src="assets/hero-cover.png" alt="معاينة أدوات منظومة المستقل العربي" loading="eager">
+          <img src="assets/hero-cover.jpg" alt="معاينة أدوات منظومة المستقل العربي" loading="eager">
           <div class="float-card">
             <span class="fc-label">السعر المقترح تلقائياً</span>
             <strong>5,612 <small>وحدة نقدية</small></strong>
@@ -243,18 +243,23 @@
     </div>
   </footer>
 
-  <!-- Launch modal (only shown while checkout links are placeholders) -->
+  <!-- Order modal -->
   <div class="modal" id="launchModal" hidden>
     <div class="modal-backdrop" data-close></div>
     <div class="modal-card">
-      <span class="tag">خطوة النشر المتبقية</span>
-      <h3>أضف رابط الدفع لتفعيل الشراء</h3>
-      <p>المنتج وصفحة البيع جاهزان بالكامل. أنشئ منتجاً جديداً على Gumroad أو Payhip، ارفع ملف <code>Freelancer-OS-Arabic.zip</code>، ثم ضع رابطه في <code>site/config.js</code> داخل <strong>GUMROAD_URL</strong>.</p>
-      <div class="modal-actions">
-        <button class="btn btn-primary" id="copyDesc">نسخ وصف المنتج الجاهز</button>
-        <a class="btn btn-outline" href="assets/Freelancer-OS-Arabic.zip" download>تنزيل حزمة المنتج</a>
-        <button class="btn btn-ghost" data-close>إغلاق</button>
-      </div>
+      <span class="tag">طلب الشراء</span>
+      <h3>احجز نسختك من المنظومة</h3>
+      <p id="orderIntro">أدخل بياناتك وسنرسل لك رابط الدفع والتسليم الفوري على بريدك خلال 24 ساعة.</p>
+      <form id="orderForm" class="order-form">
+        <label>الاسم الكامل <input type="text" name="name" required placeholder="مثال: أحمد محمد" autocomplete="name"></label>
+        <label>البريد الإلكتروني <input type="email" name="email" required placeholder="you@example.com" dir="ltr" autocomplete="email"></label>
+        <label>الباقة <select name="plan" id="orderPlan"><option value="basic">الأساسية — $19</option><option value="pro" selected>الاحترافية — $39</option><option value="full">الشاملة — $69</option></select></label>
+        <label>ملاحظة (اختياري) <textarea name="note" rows="2" placeholder="أي استفسار أو تفاصيل إضافية"></textarea></label>
+        <div class="modal-actions">
+          <button class="btn btn-primary" type="submit" id="orderSubmit">تأكيد الطلب</button>
+          <button class="btn btn-ghost" type="button" data-close>إغلاق</button>
+        </div>
+      </form>
       <p class="modal-note" id="copyStatus"></p>
     </div>
   </div>

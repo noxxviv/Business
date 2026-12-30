@@ -2,10 +2,9 @@
   const cfg = window.STORE_CONFIG || {};
   const prices = cfg.PRICES || { basic: 19, pro: 39, full: 69 };
   const cur = cfg.CURRENCY_LABEL || '$';
+  const API = cfg.API_URL || '';
 
-  document.querySelectorAll('[data-price]').forEach(el => {
-    el.textContent = prices[el.dataset.price] ?? '';
-  });
+  document.querySelectorAll('[data-price]').forEach(el => { el.textContent = prices[el.dataset.price] ?? ''; });
   document.querySelectorAll('[data-cur]').forEach(el => { el.textContent = cur; });
   document.querySelectorAll('[data-contact]').forEach(el => {
     if (cfg.CONTACT_EMAIL) el.href = 'mailto:' + cfg.CONTACT_EMAIL;
@@ -21,33 +20,25 @@
     document.querySelector('[data-panel="' + t.dataset.tab + '"]').classList.add('active');
   }));
 
-  // Checkout
   const modal = document.getElementById('launchModal');
-  const productDescription = `منظومة المستقل العربي — Freelancer OS
-حقيبة أعمال رقمية متكاملة للمستقلين العرب:
+  const status = document.getElementById('copyStatus');
+  const orderForm = document.getElementById('orderForm');
+  const orderPlan = document.getElementById('orderPlan');
+  let paymentUrl = '';
 
-• ملف Excel بـ9 أوراق ومعادلات حية: حاسبة تسعير + 3 باقات، لوحة تحكم، إدارة عملاء CRM، إدارة مشاريع، سجل فواتير، الدخل والمصروفات، مقدّر الضريبة، خطة محتوى ودليل استخدام.
-• الدليل العملي (7 فصول): التسعير، العقود، التحصيل، إدارة العملاء، الضرائب، الذكاء الاصطناعي وخطة 30 يوماً.
-• 4 قوالب قابلة للتعديل بصيغة DOCX: عقد خدمات، عرض سعر، فاتورة، و10 رسائل جاهزة.
-• مكتبة 100 برومبت عربي للذكاء الاصطناعي (PDF + CSV + JSON).
-• 6 قوائم تحقق + تقويم محتوى 30 يوماً.
-• دليل بدء سريع + شروط الاستخدام.
-
-التسليم فوري بعد الشراء · تحديثات مجانية · بدون اشتراك.
-تنبيه: الملفات أدوات تنظيمية استرشادية وليست استشارة قانونية أو ضريبية.`;
-
-  function isPlaceholder(url) {
-    return !url || url.indexOf('REPLACE_WITH') !== -1;
-  }
-  function checkoutUrl() {
-    return [cfg.GUMROAD_URL, cfg.PAYHIP_URL, cfg.SELLA_URL].find(u => !isPlaceholder(u));
+  // Load live payment setting from the deployed backend (no file editing needed)
+  if (API) {
+    fetch(API + '?asset=settings').then(r => r.json()).then(d => {
+      if (d && d.payment_url) paymentUrl = d.payment_url;
+    }).catch(() => {});
   }
 
   document.querySelectorAll('[data-buy]').forEach(btn => {
     btn.addEventListener('click', e => {
       e.preventDefault();
-      const url = checkoutUrl();
-      if (url) { window.open(url, '_blank', 'noopener'); return; }
+      if (paymentUrl) { window.open(paymentUrl, '_blank', 'noopener'); return; }
+      if (orderPlan) orderPlan.value = btn.dataset.buy || 'pro';
+      if (status) status.textContent = '';
       modal.hidden = false;
     });
   });
@@ -56,14 +47,34 @@
   });
   document.addEventListener('keydown', e => { if (e.key === 'Escape') modal.hidden = true; });
 
-  const copyBtn = document.getElementById('copyDesc');
-  const status = document.getElementById('copyStatus');
-  if (copyBtn) copyBtn.addEventListener('click', async () => {
+  if (orderForm) orderForm.addEventListener('submit', async e => {
+    e.preventDefault();
+    const btn = document.getElementById('orderSubmit');
+    btn.disabled = true; btn.textContent = 'جارٍ التسجيل…';
+    status.textContent = '';
+    const fd = new FormData(orderForm);
+    const payload = {
+      action: 'order',
+      name: String(fd.get('name') || '').trim(),
+      email: String(fd.get('email') || '').trim(),
+      plan: String(fd.get('plan') || 'pro'),
+      note: String(fd.get('note') || '').trim()
+    };
     try {
-      await navigator.clipboard.writeText(productDescription);
-      status.textContent = 'تم نسخ وصف المنتج — الصقه مباشرة في صفحة منتجك على المنصة ✓';
-    } catch (_) {
-      status.textContent = 'تعذّر النسخ التلقائي؛ انسخ الوصف من ملف publish/LAUNCH-GUIDE.md';
+      if (!API) throw new Error('الخدمة غير متصلة');
+      const r = await fetch(API, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      const d = await r.json();
+      if (!r.ok || !d.ok) throw new Error(d.error || 'تعذّر إرسال الطلب');
+      status.textContent = 'تم تسجيل طلبك رقم ' + d.code + ' ✓ سنتواصل معك على بريدك خلال 24 ساعة.';
+      orderForm.reset();
+    } catch (err) {
+      status.textContent = 'تعذّر إرسال الطلب: ' + err.message + ' — يرجى المحاولة لاحقاً.';
+    } finally {
+      btn.disabled = false; btn.textContent = 'تأكيد الطلب';
     }
   });
 })();

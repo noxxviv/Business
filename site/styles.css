@@ -1,5 +1,5 @@
-@font-face{font-family:'AmiriLocal';src:url('assets/Amiri-Regular.ttf') format('truetype');font-weight:400;font-display:swap}
-@font-face{font-family:'AmiriLocal';src:url('assets/Amiri-Bold.ttf') format('truetype');font-weight:700;font-display:swap}
+@font-face{font-family:'AmiriLocal';src:url('assets/tajawal-400.woff2') format('woff2');font-weight:400;font-display:swap}
+@font-face{font-family:'AmiriLocal';src:url('assets/tajawal-700.woff2') format('woff2');font-weight:700;font-display:swap}
 :root{
   --navy:#14213D;--navy2:#1B2B4B;--teal:#0F766E;--teal-light:#ECFDF5;--gold:#C99700;
   --ink:#1E293B;--muted:#64748B;--line:#E2E8F0;--bg:#F8FAFC;--white:#fff;
@@ -162,6 +162,12 @@ details p{margin-top:12px;font-size:14.5px;color:#475569}
 .modal-card code{background:var(--bg);border:1px solid var(--line);padding:2px 6px;border-radius:5px;font-size:13px;color:var(--teal);direction:ltr;display:inline-block}
 .modal-actions{display:flex;flex-wrap:wrap;gap:10px;margin-top:20px}
 .modal-note{font-size:13px;color:var(--teal);font-weight:700;min-height:20px;margin-top:10px}
+.order-form{display:grid;gap:12px;margin-top:16px}
+.order-form label{display:grid;gap:5px;font-size:13px;font-weight:700;color:var(--navy)}
+.order-form input,.order-form select,.order-form textarea{font-family:inherit;font-size:14px;padding:10px 12px;border:1.5px solid var(--line);border-radius:9px;background:var(--bg);color:var(--ink);width:100%}
+.order-form input:focus,.order-form select:focus,.order-form textarea:focus{outline:none;border-color:var(--teal)}
+.order-form textarea{resize:vertical}
+.modal-actions{margin-top:18px}
 @media(max-width:980px){
   .hero-grid,.sample-box,.panel.active,.who-grid{grid-template-columns:1fr}
   .pain-grid{grid-template-columns:repeat(2,1fr)}

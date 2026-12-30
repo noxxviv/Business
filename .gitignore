@@ -1,0 +1,4 @@
+# Paid product bundle — kept locally / uploaded privately to the selling platform,
+# never exposed through the public repository.
+publish/*.zip
+site/assets/*.zip
