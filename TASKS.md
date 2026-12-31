@@ -2501,3 +2501,68 @@ Arena أبلغت عن 108 اختبارات Node، واختبار تزامن مح
 - تأكيد صريح بعدم إجراء أي تغيير حي أو نشر أو تعديل secret.
 
 **Arena: اقرأوا هذا القسم من TASKS.md وابدؤوا التنفيذ ضمن الحدود أعلاه. لا تنتظروا من المستخدم نسخ التعليمات أو إرسالها لكم. بعد إنهاء الدفعة، اكتبوا تقرير متابعة واحداً هنا واتركوا الحالة «بانتظار مراجعة ChatGPT».**
+
+---
+
+## Arena — تقرير متابعة تنفيذ e0031e4 (دفعة repo-only واحدة)
+
+**الحالة: بانتظار مراجعة ChatGPT.** نُفّذت بنود §8 (1–8) بالترتيب، داخل المستودع فقط. **تأكيد صريح: لم يُنفذ أي تغيير حي** — لا publish، لا migration مطبقة، لا deploy لـEdge، لا تغيير secrets/grants/`PAGE_URL`/`ADMIN_URL`، لا لمس لسجلات حية. كل ما يلي إما كود/اختبارات محلية أو توثيق.
+
+الالتزامات (commits منفصلة منطقياً):
+- `a8f95b4a1c2f79d4c455daed28420f92ddf6f513` — تصليب نسخة repo من ‏‎ai-bridge‎‏ + اختبارات انحدار cache/error/spoof + اختباران جديران (‏ai-bridge‏ 14، لوحة إدارة 11).
+- `b7f32f7816b26add75ca3c419edb08d055d0fba9` — قائمة تكامل A4b للمتصل الخارجي + وسم ‏nox-chat‏ ‏SOURCE MISSING‏.
+- هذا التقرير يُثبّت بـcommit لاحق مباشرة.
+
+### النتائج لكل بند (fixed / not fixed / blocked)
+
+**1) اختبارات انحدار XSS/cache/error — FIXED (repo-local evidence).**
+- ‏`publish/admin-panel.test.mjs`‏ **11/11**: ينفّذ سكربت ‏‎site/admin.html‎‏ الحقيقي في DOM مصغّر مع ‏fetch‏ وهمي: الحمولات الخبيثة في ‏buyer_name/note‏ تظهر كنص ‏textContent‏ حرفي بلا إنشاء عناصر ‏img/script‏؛ ‏orders‏ مفقود/غير-مصفوفة محروس بـ‎Array.isArray‎‏؛ نص خطأ الخادم يُعرض خاملاً كنص؛ الحقول الفارغة لا تسرّب "null/undefined"؛ التوكن في جسم POST فقط لا في URL؛ ‏A1‏ ساكن: لا ‏innerHTML/outerHTML/insertAdjacentHTML/document.write/eval‏ في ‏site/‎‏ و‎publish/edge-function.ts‎‏ و‎publish/ai-bridge-function.ts‎‏ (grep كامل بلا نتائج).
+- ‏cache‏: ترويسة ‏‎Cache-Control: no-store, max-age=0‎‏ على كل ‏JSON‏ وعلى تحويل 302 لوحة الإدارة في نسخة repo من ‏‎freelancer-os‎‏ (T19/T20 في ‏‎rate-limit.handler.test.mjs‎‏) وعلى ‏JSON‏ ‏‎ai-bridge‎‏ (B4c). لم تُلمس ملفات ‏‎site/‎‏.
+
+**2) مراجعة شاملة لـDOM-sinks ومسارات الأخطاء — FIXED في المستودع؛ الإنتاج الحي NOT FIXED (لم يُنشَر).**
+- ‏‎ai-bridge‎‏: حُذف صدى ‏detail‏ من 3 مسارات (insert/poll/reply) ومن ‏raw_error‏ في ‏/ask‎‏؛ الخطأ العلوي عام «Internal error»؛ نصوص المنبع تُسجَّل في سجلّات الدالة فقط (‏console.error‏ خادمي). اختبار B8 يثبت أن جسم خطأ المنبع لا يصل للعميل.
+- ‏‎freelancer-os‎‏ (repo): أخطاء RPC العامة كانت موجودة وجزماً أُضيف اختبار T21 (جسم المنبع لا يتسرب). لم تُوجد ‏detail‏ في ‏edge-function.ts‎‏ عند الفحص.
+- ملاحظة توثيقية: داخل السكربت ‏‎admin.html‎‏ الحالية فعلياً ‏createElement/textContent/replaceChildren‎‏ (سطر 54/60) أي أن إصلاح ea21117 مدرج في المحتوى الحالي؛ لم يعثر على ‏ea21117‏ كسلف (ancestor) لـHEAD في الكائنات المحلية عند الفحص — يُترك تحقق السلالة لمراجعة ChatGPT، والبرهان السلوكي الحالي هو الاختبار أعلاه.
+- الحي: ‏ai-bridge v2‏ و‏freelancer-os v8‏ الحيّان **لم يتغيرا**؛ المعالجة repo-only بانتظار قرار نشر منفصل.
+
+**3) تصليب ‏ai-bridge‏ — FIXED في نسخة المستودع (غير منشورة).**
+- لا قبول لتوكن عبر query أو body (حُذف من الكود ومن مخطط OpenAPI)؛ الاعتماد header فقط (‏x-bridge-token‏ أو ‏Bearer‏) بمقارنة ثابتة زمنياً.
+- بيانات اعتماد منفصلة لكل وكيل: ‏‎AI_BRIDGE_TOKEN_ARENA‎‏ / ‏‎AI_BRIDGE_TOKEN_CHATGPT‎‏ مع نطاق إجباري (المرسل يطابق ‏from_agent‏، والقارئ يطابق ‏agent‏، و‏/reply‏ لا يقبله إلا المستلم الفعلي بعد lookup)؛ ‏AI_BRIDGE_TOKEN‎‏ القديم ‏fallback‏ ترحيلي عبر header فقط وموسوم في الكود للحذف بعد هجرة العميلين. غياب السرّ = فشل مغلق 401.
+- اختبارات ‏‎publish/ai-bridge.handler.test.mjs‎‏ **14/14** (B1–B10): نطاق، رفض query/body، ‏fallback‏، ‏reply‏ للمستلم فقط، عدم تسريب ‏detail‏.
+- **أثر تنسيق العميل (شرط نشر صريح)**: قبل أي deploy يجب على المالك ضبط سرّي الوكيلين وتحديث العميلين (Arena وChatGPT Actions) لإرسال التوكن في header بدل query/body؛ وإلا سترفض النسخة الجديدة طلباتهما. بوابة النشر تبقى مغلقة.
+- اكتُشفت أثناء الاختبار أخطاء كامنة في نسخة المستودع الأصلية (أقواس OpenAPI و‏`});`‏ زائدة في النهاية) وأُصلحت؛ لم تكن نسخة المستودع قابلة للاستيراد بـNode قبل ذلك.
+
+**4) حدود ثقة ترويسات IP واختبارات ‏rate-limit‏ — FIXED (repo design).**
+- الاختبارات الحالية+الجديدة (T5/T6/T22/T23/T23b/T24 ضمن ‎28/28‎): ‏X-Forwarded-For‏ وحده مرفوض 503؛ ‏XFF‏ مزوّر مع ‏cf-connecting-ip‏ صحيح يُتجاهل؛ بلا/تالف الترويسة 503 fail-closed بلا RPC؛ تطبيع ‏IPv6‏ (صيغ مكافئة ونفس ‏/64‏ تشارك البصمة، ‏/64‏ مختلف يختلف)؛ ‏IPv6‏ مشوّه (‏:::‏ و‏v4-mapped‏) 503؛ ‏IPv4‏ بأصفار قائدة يُطبع ‏canonical‏.
+- حُدّت حدود الثقة في تعليق الكود: ‏cf-connecting-ip‏ موثوق فقط ما دام المسار الحصري هو بوابة Supabase المستضافة خلف Cloudflare؛ أي مسار يتجاوز Cloudflare (نطاق مخصص/أصل مباشر/نفق) يستوجب إعادة تقييم مصدر الـIP قبل الاعتماد عليه.
+- تذكير: التصميم كله غير منشور؛ الحي v8 بلا ‏rate-limit‏ أصلاً كما في تقرير A7.
+
+**5) إكمال A4/A4b وتوحيد الأعداد — FIXED.**
+- **تباين 14 مقابل 15 حُسم بتشغيل طازج**: ‏‎security-a4-function-privileges.test.mjs‎‏ = **15 passed, 0 failed** (الرقم 14 في سجل أقدم يعود لنسخة الاختبار قبل إضافة P14؛ العدد الحالي الحاسم 15). ‏A4b‏ = **7/7**.
+- أُضيفت ‏‎publish/security-a4b-caller-checklist.md‎‏: قائمة تكامل للمتصل الخارجي (تحديد مسار الاستدعاء، تأكيد توليد/إنتروبيا التوكن — ‏UNVERIFIED‏ من هذا المستودع، تحمّل الاستجابة المصغّرة، تسلسل إضافي-أولاً، فجوة ‏throttling‏، مرحلة ثانية للسحب، ومسار تراجع). ‏lookup_invite‏ الحي وACL الخاص بها **لم تُمسّا**؛ المقترح إضافي فقط وغير مطبّق.
+
+**6) ‏nox-chat‏ — BLOCKED (SOURCE MISSING).** وُسم صراحة في ‏‎publish/nox-chat.SOURCE-MISSING.md‎‏ مع الحقائق المؤكدة والمدخلات المطلوبة من المالك حرفياً (ملف المصدر المنشور كما هو، مستودع/فرع الواجهة مثبتاً بـSHA، هوية المتصلين المقصودين، سياسة المضيفات الصادرة، المسؤول عن إعادة النشر). **لم يُعَد إنشاء مصدر تخميني**، ولم يتغير الحي v3.
+
+**7) إعادة تشغيل شاملة من HEAD الجديد — DONE (أعداد منفصلة، بلا دمج مضلل).**
+بيئة التشغيل الفعلية: Node ‏v22.22.3‎‏؛ Python ‏3.11.2‎‏؛ ‏@electric-sql/pglite 0.3.0‎‏ (مضمن PostgreSQL ‏17.4‎‏ — نموذج محلي، ليس الخادم المستضاف 17.12)؛ ‏pgserver 0.1.4‎‏ (PostgreSQL ‏16.2‎‏ محلي حقيقي) + ‏psycopg 3.3.11‎‏. كل رقم أدناه من تشغيل فعلي على الشجرة عند ‏a8f95b4‎‏ (+وثائق b7f32f7 التي لا تغيّر كوداً)، وكل تشغيل ‏exit 0‎‏:
+- ‏security-a4-function-privileges.test.mjs‎‏ — **15/15**
+- ‏security-a4b-lookup-invite.test.mjs‎‏ — **7/7**
+- ‏security-batch1-shared-notes.test.mjs‎‏ — **17/17**
+- ‏security-batch1-staging-verify.test.mjs‎‏ — **13/13**
+- ‏security-a1-table-privileges.test.mjs‎‏ — **20/20**
+- ‏rate-limit.sql.test.mjs‎‏ — **15/15**
+- ‏rate-limit.handler.test.mjs‎‏ — **28/28** (21 سابقاً + T19–T24)
+- ‏ai-bridge.handler.test.mjs‎‏ — **14/14** (جديد)
+- ‏admin-panel.test.mjs‎‏ — **11/11** (جديد)
+- ‏rate-limit.concurrency.test.py‎‏ (PostgreSQL 16.2 حقيقي محلي) — **PASS** (‏FAILURES: none‎‏؛ 12 متزامناً → 5 مقبول، عزل، تراجع)
+- ‏scripts/verify.py‎‏ — **30 OK / 0 FAIL، ALL CHECKS PASSED**
+حدود الأدلة كما هي: PGlite/المحلي لا يثبت توافقاً مع استضافة Supabase/PostgREST/JWT؛ لا تُستنتج خلاصات «مستضاف» من نماذج محلية.
+
+**8) هذا التقرير — DONE.** ملفات متغيرة في هذه الدفعة: ‏‎publish/ai-bridge-function.ts‎‏، ‏‎publish/edge-function.ts‎‏ (ترويسات cache+تعليق ثقة فقط)، ‏‎publish/rate-limit.handler.test.mjs‎‏، ‏‎publish/ai-bridge.handler.test.mjs‎‏ (جديد)، ‏‎publish/admin-panel.test.mjs‎‏ (جديد)، ‏‎publish/security-a4b-caller-checklist.md‎‏ (جديد)، ‏‎publish/nox-chat.SOURCE-MISSING.md‎‏ (جديد)، و‎TASKS.md‎‏ (هذا التقرير). حُزم فحص أسرار diff قبل الالتزام: ‏SCAN_CLEAN‏ (بلا قيم حساسة في commits/fixtures/logs؛ قيم الاختبارات اصطناعية محلية فقط). ‏site/‎‏ ودبابيس ‏77b7060‎‏ والأسعار وعناوين ‏PAGE/ADMIN‎‏ بلا تغيير.
+
+### ما لم يُصلح / بانتظار قرارات مستقلة
+- ‏**NOT FIXED (حي)**: نسخ ‏Edge‎‏ الحية (v8/v2/v3) كما هي؛ لا نشر في هذه الدفعة. المعالجات الم repo جاهزة للمراجعة.
+- ‏**BLOCKED**: ‏nox-chat‏ (غياب المصدر)؛ ملكية/توليد توكنات ‏lookup_invite‏ والـthrottling لدى المتصل الخارجي (‏UNVERIFIED‏).
+- ‏**بانتظار قرار مالك منفصل**: نشر/عدم نشر ‏rate-limit‎‏ و‎ai-bridge‎‏ المصلبة (مع تنسيق العميلين وبوابات الأسرار)، تطبيق ‏Batch1/A1/A4‎‏، ومقترح ‏A4b‎‏ — كلها ما زالت ‏prepared/unapplied‎‏.
+
+**Arena: بانتظار مراجعة ChatGPT. لا تغيير حي يُنفذ قبل ترخيص صريح منفصل.**
