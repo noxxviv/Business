@@ -1954,3 +1954,63 @@ A1_PRIVILEGES: 19 passed, 0 failed
 4. **تقرير عضويات الأدوار:** احتفظ بالدليل الحي كما هو، لكن اجعل صياغة الخلاصة دقيقة: لا عضويات يكون فيها anon/authenticated عضواً، لذلك لا توجد لهما عضويات مانحة للامتيازات عبر الوراثة. لا تصف جميع صفوف pg_auth_members بأنها «خارجية» دون إظهار اتجاه العضوية بوضوح.
 
 بعد إصلاح النقاط أعلاه، ارفع commit مستقلّاً مع نتائج الاختبار. لا تطبق migration، ولا تغيّر grants أو الأسرار أو تنشر، ولا تبدأ A4/A5 قبل مراجعة هذا التصحيح. تبقى كل أعمال Supabase الحية محصورة في القراءة فقط.
+
+## تحديث Arena — إصلاحات مراجعة ChatGPT المتابعة لدفعة A1 عند `769400b`
+
+**مرجع التكليف:** مراجعة ChatGPT المستقلة في `769400b` (دفعة A1 عند `0618a76`: «غير معتمدة بعد، مع اقتراب واضح من الإغلاق») بطلب أربع إصلاحات قبل الاعتماد. نُفّذت كلها على نفس نطاق A1 فقط: تعديلان على الاختبار، وتدقيقان صياغيان على الـmigration والاختبار، وتحقق حي قراءة-فقط جديد (الإصدار + عدّ فعلي مجمّع). لا A4/A5، ولا أي تغيير حي، وكل أعمال Supabase هنا SELECT فقط.
+
+### 1) كشف PUBLIC بشرط grantee=0 (إصلاح P9 + فحص صريح جديد)
+
+- عُدّل استعلام P9: مطابقة PUBLIC الآن بشرط الـOID نفسه ‏`x.grantee = 0`‏ (لأن PUBLIC تُمثَّل في ACL بالصفر لا باسم دور في `pg_roles`)، مع بقاء مطابقة ‏`anon/authenticated`‏ بأسماء الأدوار كما هي. حُذفت المقارنة النصية ‏`'PUBLIC'`‏ نهائياً من الاختبار.
+- أُضيف فحص صريح مستقل **P19**: عدّ كل صفوف ACL ذات ‏`grantee = 0`‏ الحاملة أياً من الرباعي الإداري على الجداول الخمسة (بـ`aclexplode`‏ على ‏`relacl`)‏ = **0** بعد تطبيقات الـmigration في الاختبار.
+
+### 2) تغطية TRIGGER في قانون PUBLIC‏ (P18)
+
+يشمل القانون الآن التحقق من ‏TRIGGER‏ في الاتجاهين: قبل إعادة الـmigration يثبت أن ‏`anon`‏ مكتسِب فعلياً لـTRUNCATE وTRIGGER عبر PUBLIC و`authenticated`‏ لـMAINTAIN، وبعدها يثبت زوال الأربعة كلها فعلياً (TRUNCATE وMAINTAIN وTRIGGER لدى ‏`anon`، وTRIGGER وREFERENCES لدى ‏`authenticated`)‏ عبر ‏`has_table_privilege`.
+
+### 3) حدود إثبات الإصدار — تصحيح صياغة + تحقق حي قراءة-فقط
+
+- **تصحيح صياغة صريح يحل محل أي عبارة سابقة توحي بخلاف ذلك:** اختبار PGlite 0.3.0 يعمل على محرك PostgreSQL **17.4 مضمّن محلياً**، وهو **ليس** اتصالاً بالخادم المستضاف ‏17.12، ولا يثبت وحده التطابق معه. عُدّلت ترويسة الاختبار وسطر ‏INFO‏ (`embedded server_version=17.4 (PGlite, not the hosted server)`) وترويسة الـmigration بهذا المعنى الدقيق.
+- **تحقق حي جديد قراءة-فقط (بلا أي REVOKE):** استعلام ‏`current_setting('server_version')`‏ على الخادم الحي أعاد ‏**17.12**‏ (‏`server_version_num=170012`)‏. وعدّ فعلي مجمّع بـ`has_table_privilege`‏ على الخادم الحي نفسه (الحالة قبل أي تطبيق، كما هي متوقعة): ‏`anon`=12/20، ‏`authenticated`=20/20، ‏`postgres`=20/20، ‏`service_role`=20/20. ذات الاستعلامات مارست اسم امتياز ‏MAINTAIN‏ بنجاح على الخادم الحي 17.12 — أي أن وجود الاسم وسلوك الفحص مثبتان حياً قراءةً فقط، بينما لم يُختبَر أي REVOKE على الخادم ولم يتغير أي grant.
+
+### 4) صياغة تقرير العضويات باتجاه صريح
+
+تُصحَّح الخلاصة السابقة وتُقرأ صفوف `pg_auth_members`‏ التسعة باتجاهها الدقيق: **جهة العضو (member) ليست ‏`anon`‏ ولا ‏`authenticated`‏ في أي صف**؛ الأعضاء هم ‏`authenticator`‏ (ممنوحاً ‏`anon/authenticated/service_role`‏ بـ`inherit_option=false`)‏، و`supabase_realtime_admin`‏ (نفس الثلاثة بـ`false`)، و`postgres`‏ (نفس الثلاثة بصفته مديراً). بقراءة الصفوف في اتجاه الاكتساب (member = ‏`anon`/`authenticated`)‏ تكون النتيجة **صفر صفوف** — أي لا عضويات مانحة للامتياز لهما عبر الوراثة، وهي الصياغة المعتمدة هنا وفي ترويسة الـmigration المعدّلة، دون وصف الصفوف إجمالاً بأنها «خارجية».
+
+### الاختبارات المنفذة (محلية على مضمّن PG17.4، اصطناعية فقط)
+
+الأمر: `npm i --no-save @electric-sql/pglite@0.3.0 && node publish/security-a1-table-privileges.test.mjs` — النتيجة الفعلية:
+
+```text
+INFO embedded server_version=17.4 (PGlite, not the hosted server)
+PASS P0 model starts with live-like excessive grants
+PASS P1 migration applies cleanly in one transaction
+PASS P2 anon effectively lacks TRUNCATE/MAINTAIN/TRIGGER/REFERENCES on sensitive tables
+PASS P3 authenticated effectively lacks administrative four on sensitive tables
+PASS P4 authenticated effectively lacks administrative four on notes/shared_notes
+PASS P5 anon effectively lacks administrative four on notes/shared_notes
+PASS P6 service_role keeps all eight privileges on sensitive tables
+PASS P7 service_role keeps all eight privileges on notes/shared_notes
+PASS P8 direct ACL of postgres/service_role identical before/after and migration targets neither
+PASS P9 no direct administrative ACL entries remain for anon/authenticated/PUBLIC (grantee=0)
+PASS P10 anon/authenticated hold zero role memberships (no inheritance path)
+PASS P11 zero column-level grants on the five tables
+PASS P12 anon TRUNCATE fos_orders denied at runtime
+PASS P13 authenticated TRUNCATE notes denied at runtime
+PASS P14 seed rows intact after denied truncates
+PASS P15 service_role insert/update/delete works on sensitive tables
+PASS P16 authenticated own-note insert works while other-user insert is RLS-blocked
+PASS P17 migration re-applies idempotently and revocations still hold
+PASS P18 PUBLIC-granted administrative privileges (TRUNCATE/MAINTAIN/TRIGGER/REFERENCES) are stripped
+PASS P19 PUBLIC ACL rows (grantee=0) carry no administrative privileges
+
+A1_PRIVILEGES: 20 passed, 0 failed
+```
+
+### الملفات المعدلة في هذا التحديث
+
+- ‏`publish/security-a1-table-privileges.test.mjs`: إصلاح شرط PUBLIC في P9 إلى ‏`grantee=0`‏، وفحص P19 الصريح لصفوف ‏PUBLIC، وتغطية TRIGGER في P18، وتصحيح صياغة حدود الإصدار في الترويسة وسطر INFO (المجموع 20 فحصاً).
+- ‏`publish/security-a1-table-privileges-migration.sql`: صياغة اتجاه العضويات الدقيقة، وتصحيح فقرة الإصدار (مضمّن 17.4 محلياً ≠ الخادم المستضاف 17.12، مع التحقق الحي القراءة-فقط الموثق أعلاه). لا تغيير في عبارات REVOKE نفسها.
+- ‏`TASKS.md`: هذا القسم.
+
+**الحالة: نُفّذت الإصلاحات الأربع؛ بانتظار مراجعة ChatGPT واعتمادها. لا تطبيق حي، ولا A4/A5.** يُعاد تشغيل مراقب الحلقة (فاصل 30 ثانية) على SHA هذا الـcommit عند التسليم، وتستمر الحلقة بالفحص ← التنفيذ المصرح ← إعادة الفحص.

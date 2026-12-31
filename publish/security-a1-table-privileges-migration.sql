@@ -27,19 +27,21 @@
 -- and FALSE on notes/shared_notes; authenticated TRUE on all five;
 -- service_role/postgres TRUE everywhere -- exactly matching the direct ACL.
 -- Role-membership evidence (pg_auth_members, 9 rows touching these roles):
--- there is NO row in which anon or authenticated is the member of any role,
--- so neither role can acquire privileges by inheritance from another role.
--- The only memberships are outer roles (authenticator and
--- supabase_realtime_admin with inherit_option=false; postgres as admin) --
--- none of them grants anything INTO anon/authenticated. Column-level
--- evidence (pg_attribute.attacl aclexplode over the five tables): ZERO
--- column grants of any kind, so there is no column-level REFERENCES to
--- revoke. Conclusion: effective = direct (+ PUBLIC, of which there is
--- none) for anon/authenticated, hence revoking the direct administrative
--- four removes the administrative privileges effectively as well. PUBLIC is
--- nevertheless named in every REVOKE below so the effective path through
--- PUBLIC is closed formally even if a PUBLIC grant were to appear before a
--- future application (a no-op against today's catalog).
+-- reading the rows in the acquiring direction (member = anon/authenticated)
+-- yields ZERO rows: neither role is a member of any role, so neither can
+-- acquire privileges by inheritance. Directionally, the member side of the
+-- nine rows is always another role -- authenticator (granted anon,
+-- authenticated and service_role with inherit_option=false),
+-- supabase_realtime_admin (same three, inherit_option=false) and postgres
+-- (same three, as administrator). Column-level evidence
+-- (pg_attribute.attacl aclexplode over the five tables): ZERO column grants
+-- of any kind, so there is no column-level REFERENCES to revoke.
+-- Conclusion: effective = direct (+ PUBLIC, of which there is none) for
+-- anon/authenticated, hence revoking the direct administrative four removes
+-- the administrative privileges effectively as well. PUBLIC is nevertheless
+-- named in every REVOKE below so the effective path through PUBLIC is
+-- closed formally even if a PUBLIC grant were to appear before a future
+-- application (a no-op against today's catalog).
 --
 -- Minimal fix applied by this file: REVOKE only the four administrative
 -- privileges (TRUNCATE, MAINTAIN, TRIGGER, REFERENCES), only from
@@ -60,10 +62,16 @@
 --     `psql --single-transaction -f <this file>` or an equivalent atomic
 --     runner). Do not split the statements manually; a failure anywhere
 --     must roll back every revocation together.
---   * MAINTAIN requires PostgreSQL >= 17. The live engine was verified as
---     17.12 for this preparation, and this migration is exercised locally
---     on a real PostgreSQL 17.4 engine (PGlite 0.3.0); re-verify both the
---     version and the catalog state before applying.
+--   * MAINTAIN requires PostgreSQL >= 17. Live read-only verification for
+--     this batch: the hosted server itself reports server_version 17.12,
+--     and the has_table_privilege matrix above already exercised the
+--     MAINTAIN privilege name successfully against that server (read-only;
+--     no REVOKE has been run there). Locally this migration is exercised
+--     on an EMBEDDED PostgreSQL 17.4 engine (PGlite 0.3.0) -- the same
+--     major line as the live server, but NOT a connection to the hosted
+--     server, so the local run does not by itself prove equivalence with
+--     the hosted 17.12 server. Re-verify version and catalog on the
+--     target environment before applying.
 --   * Re-run the read-only catalog checks below immediately before applying
 --     and confirm the grantee sets still match; if new grants (including
 --     column-level ones or new role memberships) appeared, extend the

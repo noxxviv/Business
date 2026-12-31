@@ -11,13 +11,22 @@
 //   - anon/authenticated lose the administrative four EFFECTIVELY
 //     (has_table_privilege), not just in the direct ACL,
 //   - no direct administrative ACL entries remain for anon/authenticated/
-//     PUBLIC, and no column-level grants exist on the five tables,
+//     PUBLIC (PUBLIC is ACL OID 0, not a pg_roles name), and no
+//     column-level grants exist on the five tables,
 //   - the direct ACL entries of postgres/service_role are IDENTICAL before
 //     and after the migration (snapshot comparison) and no REVOKE statement
 //     targets them,
-//   - a PUBLIC-grant canary is stripped by the migration too,
+//   - a PUBLIC-grant canary covering all four administrative privileges
+//     (including TRIGGER) is stripped by the migration too,
 //   - service_role application paths and authenticated RLS DML still work.
-// Run on a PostgreSQL 17 engine for production-version evidence:
+// Version-evidence limits (review point 3): run on an EMBEDDED PostgreSQL
+// 17.4 engine (PGlite 0.3.0) -- the same major line as the live hosted
+// 17.12 server, but NOT a connection to that hosted server, so this run
+// does not by itself prove equivalence with it. The live facts used here
+// (server_version 17.12 reported by the hosted server itself, and the
+// MAINTAIN privilege name accepted by has_table_privilege there) were
+// verified read-only against the hosted server instead; no REVOKE has
+// been run there.
 //   npm i --no-save @electric-sql/pglite@0.3.0   (ships PostgreSQL 17.4)
 //   node publish/security-a1-table-privileges.test.mjs
 // Nothing here touches the live Supabase project.
@@ -82,7 +91,7 @@ async function aclSnapshot(granteeCsv) {
 
 // --- setup: production-mirrored roles, grants, RLS (synthetic only) ---
 const ver = await db.query("select current_setting('server_version') as v");
-console.log('INFO server_version=' + ver.rows[0].v);
+console.log('INFO embedded server_version=' + ver.rows[0].v + ' (PGlite, not the hosted server)');
 
 await db.exec(`
   create role anon nologin;
@@ -171,15 +180,17 @@ check('P8 direct ACL of postgres/service_role identical before/after and migrati
   aclBefore === aclAfter && noTarget);
 
 // Point 1 fix (direct side): no administrative ACL entries remain for
-// anon/authenticated/PUBLIC anywhere on the five tables.
+// anon/authenticated/PUBLIC anywhere on the five tables. PUBLIC is
+// represented in ACLs by OID 0, not by a pg_roles name, so it is matched
+// as x.grantee = 0; anon/authenticated are matched by role name.
 const directAdminLeft = await countOf(`
   select count(*)::int as n from pg_class c
   cross join lateral aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) x
   join pg_namespace n on n.oid = c.relnamespace and n.nspname = 'public'
   where c.relkind in ('r','p') and c.relname in (${TABLES_SQL})
     and x.privilege_type in ('TRUNCATE','MAINTAIN','TRIGGER','REFERENCES')
-    and x.grantee::regrole::text in ('anon','authenticated','PUBLIC')`);
-check('P9 no direct administrative ACL entries remain for anon/authenticated/PUBLIC', directAdminLeft === 0);
+    and (x.grantee = 0 or x.grantee::regrole::text in ('anon','authenticated'))`);
+check('P9 no direct administrative ACL entries remain for anon/authenticated/PUBLIC (grantee=0)', directAdminLeft === 0);
 
 // Point 1 fix (membership side, model mirrors the live pg_auth_members
 // evidence): anon/authenticated are members of no role at all.
@@ -261,8 +272,12 @@ check('P17 migration re-applies idempotently and revocations still hold',
   twice && (await roleLacksAdmin('anon', SENSITIVE)) && (await roleLacksAdmin('authenticated', NOTES_TABLES)));
 
 // --- PUBLIC canary: privileges granted to PUBLIC must be stripped too ---
+// Covers all four administrative privileges, TRIGGER included (review fix).
 await db.exec('grant truncate, maintain, trigger, references on public.fos_orders to public');
-const viaPublicBefore = await hasPriv('anon', 'fos_orders', 'TRUNCATE');
+const viaPublicBefore =
+  (await hasPriv('anon', 'fos_orders', 'TRUNCATE')) &&
+  (await hasPriv('anon', 'fos_orders', 'TRIGGER')) &&
+  (await hasPriv('authenticated', 'fos_orders', 'MAINTAIN'));
 let canaryOk = false;
 try {
   await db.exec('begin;');
@@ -270,13 +285,27 @@ try {
   await db.exec('commit;');
   canaryOk = viaPublicBefore &&
     !(await hasPriv('anon', 'fos_orders', 'TRUNCATE')) &&
+    !(await hasPriv('anon', 'fos_orders', 'TRIGGER')) &&
+    !(await hasPriv('authenticated', 'fos_orders', 'TRIGGER')) &&
     !(await hasPriv('authenticated', 'fos_orders', 'REFERENCES')) &&
     !(await hasPriv('anon', 'fos_orders', 'MAINTAIN'));
 } catch (e) {
   console.log('PUBLIC canary error: ' + String(e && e.message || e));
   try { await db.exec('rollback;'); } catch {}
 }
-check('P18 PUBLIC-granted administrative privileges are stripped by the migration', canaryOk);
+check('P18 PUBLIC-granted administrative privileges (TRUNCATE/MAINTAIN/TRIGGER/REFERENCES) are stripped', canaryOk);
+
+// Explicit PUBLIC-row proof (review fix): after the migration applications
+// above, no ACL row with grantee = 0 (PUBLIC) carries any administrative
+// privilege on any of the five tables — matched by OID, never by name text.
+const publicRowsLeft = await countOf(`
+  select count(*)::int as n from pg_class c
+  cross join lateral aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) x
+  join pg_namespace n on n.oid = c.relnamespace and n.nspname = 'public'
+  where c.relkind in ('r','p') and c.relname in (${TABLES_SQL})
+    and x.grantee = 0
+    and x.privilege_type in ('TRUNCATE','MAINTAIN','TRIGGER','REFERENCES')`);
+check('P19 PUBLIC ACL rows (grantee=0) carry no administrative privileges', publicRowsLeft === 0);
 
 console.log(`\nA1_PRIVILEGES: ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);
