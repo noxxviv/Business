@@ -42,6 +42,12 @@
 --     shows CREATE denied for anon/authenticated/service_role and USAGE
 --     only (owner pg_database_owner; PUBLIC holds USAGE only, ACL OID 0).
 --     Nothing to revoke; the local test asserts this state.
+--   * Trigger linkage (read-only, this batch): handle_new_user is bound
+--     to the single enabled trigger on_auth_user_created AFTER INSERT ON
+--     auth.users (relation owner supabase_auth_admin, function owner
+--     postgres); rls_auto_enable is bound to the single enabled event
+--     trigger ensure_rls ON ddl_command_end (owner postgres). No new
+--     trigger was created on the live database for this preparation.
 --
 -- Execution contract (required for any future approved application):
 --   * Run this entire file inside ONE transaction (e.g.
@@ -96,8 +102,13 @@ grant execute on function public.create_connection(text) to authenticated, servi
 revoke execute on function public.export_my_data() from public, anon;
 grant execute on function public.export_my_data() to authenticated, service_role;
 
+-- No direct-caller grant is added for the two trigger-mechanism functions:
+-- handle_new_user fires only via the on_auth_user_created trigger on
+-- auth.users (single bound trigger, enabled, verified read-only for this
+-- batch); trigger firing does not use caller EXECUTE. Any pre-existing
+-- authenticated grant is left exactly as-is; postgres/service_role are
+-- untouched.
 revoke execute on function public.handle_new_user() from public, anon;
-grant execute on function public.handle_new_user() to authenticated, service_role;
 
 revoke execute on function public.mark_messages_read(uuid) from public, anon;
 grant execute on function public.mark_messages_read(uuid) to authenticated, service_role;
@@ -105,5 +116,10 @@ grant execute on function public.mark_messages_read(uuid) to authenticated, serv
 revoke execute on function public.open_sealed_letter(uuid) from public, anon;
 grant execute on function public.open_sealed_letter(uuid) to authenticated, service_role;
 
+-- Same for the event-trigger function: rls_auto_enable fires only via the
+-- ensure_rls event trigger on ddl_command_end (single bound event trigger,
+-- enabled, verified read-only for this batch). No direct-caller grant is
+-- added; its one dynamic EXECUTE format(...) over the catalog
+-- object_identity with search_path pinned to pg_catalog, pg_temp is
+-- noted in TASKS.md and not changed here.
 revoke execute on function public.rls_auto_enable() from public, anon;
-grant execute on function public.rls_auto_enable() to authenticated, service_role;

@@ -273,7 +273,7 @@ try {
   console.log('authenticated path error: ' + String(err && err.message || err));
   try { await db.exec('set role none'); } catch {}
 }
-check('P9 authenticated create_connection works and export_my_data returns caller uid',
+check('P9 authenticated model-clone create_connection works and export_my_data model returns caller uid (model-limited ACL/behavior, not live-body equivalence)',
   authWorks && exportUid === USER_A);
 
 let triggerFired = false;
@@ -321,6 +321,23 @@ try {
 let anonStill2 = 0;
 for (const sig of EXCESSIVE) if (await canExec('anon', sig)) anonStill2++;
 check('P13 migration re-applies idempotently; anon still denied on the six', twice && anonStill2 === 0);
+
+// Rollback behavior (transactional DDL): re-grant anon EXECUTE first so
+// the transaction starts from the pre-migration shape, apply inside the
+// transaction (anon denied), roll back, and anon EXECUTE must be restored.
+let rolledBack = false;
+try {
+  await db.exec('grant execute on function public.create_connection(text) to anon');
+  await db.exec('begin;');
+  await db.exec(migration);
+  const deniedInside = !(await canExec('anon', 'public.create_connection(text)'));
+  await db.exec('rollback;');
+  rolledBack = deniedInside && (await canExec('anon', 'public.create_connection(text)'));
+} catch (e) {
+  console.log('rollback path error: ' + String(e && e.message || e));
+  try { await db.exec('rollback;'); } catch {}
+}
+check('P14 rollback restores pre-transaction ACL (denied inside tx, anon EXECUTE back after rollback)', rolledBack);
 
 console.log(`\nA4_FUNCTIONS: ${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);
