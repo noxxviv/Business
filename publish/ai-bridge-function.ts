@@ -54,10 +54,12 @@ function overLimit(key: string, limit: number, windowMs: number, record = true):
     if (b) buckets.delete(key); // expired own slot is reusable
     if (isNewKey && buckets.size >= BUCKETS_MAX) {
       pruneExpiredBuckets(now);
-      // F11 overflow policy: NEVER evict an active bucket (that would reset
-      // its source's counter). New sources beyond the cap stay untracked
-      // until space frees via expiry; existing buckets keep their counts.
-      if (buckets.size >= BUCKETS_MAX) return false;
+      // F11+F12 overflow policy: NEVER evict an active bucket (that would
+      // reset its source's counter), and NEVER let an untracked new source
+      // proceed unlimited. Allocation failure is fail-closed: return true
+      // (blocked) so callers reject generically (429) before any DB lookup.
+      // Existing buckets keep their counts untouched.
+      if (buckets.size >= BUCKETS_MAX) return true;
     }
     b = { count: 0, resetAt: now + windowMs }; buckets.set(key, b);
   }

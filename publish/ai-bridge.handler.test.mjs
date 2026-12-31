@@ -272,7 +272,7 @@ let v1flood = res.status === 401;
 for (let i = 0; i < 700; i++) {
   const ip = `203.0.${(i >> 8) & 255}.${i & 255}`;
   const r = await wrongFrom(ip);
-  if (r.status !== 401) v1flood = false;
+  if (r.status !== 401 && r.status !== 429) v1flood = false; // 401 tracked / 429 overflow fail-closed (F12)
 }
 const v1seq = [];
 for (let i = 0; i < 10; i++) {
@@ -281,6 +281,17 @@ for (let i = 0; i < 10; i++) {
 }
 check('V1 low-count reply bucket retained at cap (no counter reset)',
   v1flood && v1seq.join(',') === '401,401,401,401,401,401,401,401,401,429', v1seq.join(','));
+
+
+// W1 (F12) overflow source rejected BEFORE DB lookup: map is saturated by
+// V1's flood, so a brand-new source (even with a correct token) gets 429
+// fail-closed and no select=to_agent lookup is issued for it.
+reset(); replyRecipient = 'chatgpt';
+const wLookups = () => dbCalls.filter((c) => c.url.includes('select=to_agent')).length;
+const wBefore = wLookups();
+res = await call('?op=reply', { headers: { ...CHATGPT, 'cf-connecting-ip': '203.0.113.200' }, body: { id: 7, result: 'x' } });
+check('W1 overflow reply source -> 429 before DB lookup (no lookup issued)',
+  res.status === 429 && wLookups() === wBefore, `status=${res.status} lookups=${wLookups()}`);
 
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);
