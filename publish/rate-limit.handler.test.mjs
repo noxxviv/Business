@@ -257,5 +257,46 @@ res = await postAdmin(ENV.FOS_ADMIN_TOKEN);
 check('T27 without source identity failures never lock out correct admin',
   t27ok && res.status === 200, `last=${res.status}`);
 
+
+// U1/U2 (F10) bounded adminFails storage + active-bucket retention.
+// Uses a fake clock (Date.now override, restored after) to cross windows.
+{
+  const realNow = Date.now;
+  let fakeNow = realNow();
+  Date.now = () => fakeNow;
+  try {
+    const S1 = '198.51.100.30';
+    let u1pre = true;
+    for (let i = 0; i < 4; i++) {
+      const r = await postAdmin('wrong-admin-token', S1);
+      if (r.status !== 401) u1pre = false;
+    }
+    // Flood > ADMIN_FAILS_MAX (1024) distinct sources, one failure each.
+    let floodOk = true;
+    for (let i = 0; i < 1100; i++) {
+      const ip = `198.51.${(i >> 8) & 255}.${i & 255}`;
+      const r = await postAdmin('wrong-admin-token', ip);
+      if (r.status !== 401) floodOk = false;
+    }
+    const u1fifth = await postAdmin('wrong-admin-token', S1);
+    const u1sixth = await postAdmin('wrong-admin-token', S1);
+    check('U1 active bucket retained through >cap flood (5th=401, 6th=429)',
+      u1pre && floodOk && u1fifth.status === 401 && u1sixth.status === 429,
+      `fifth=${u1fifth.status} sixth=${u1sixth.status}`);
+
+    fakeNow += 61000; // cross into a fresh window for S1
+    let u2ok = true;
+    for (let i = 0; i < 5; i++) {
+      const r = await postAdmin('wrong-admin-token', S1);
+      if (r.status !== 401) u2ok = false;
+    }
+    const u2sixth = await postAdmin('wrong-admin-token', S1);
+    check('U2 expired window resets counter (no stale lockout, sweep-safe)',
+      u2ok && u2sixth.status === 429, `sixth=${u2sixth.status}`);
+  } finally {
+    Date.now = realNow;
+  }
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

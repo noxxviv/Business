@@ -170,6 +170,7 @@ async function createOrderAtomic(
 // and reset on cold start.
 
 const adminFails = new Map<string, { count: number; resetAt: number }>();
+const ADMIN_FAILS_MAX = 1024;
 
 Deno.serve(async (req: Request) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: CORS });
@@ -228,7 +229,21 @@ Deno.serve(async (req: Request) => {
       let failBucket: { count: number; resetAt: number } | undefined;
       if (adminKey) {
         failBucket = adminFails.get(adminKey);
-        if (!failBucket || failBucket.resetAt <= now) { failBucket = { count: 0, resetAt: now + 60000 }; adminFails.set(adminKey, failBucket); }
+        if (!failBucket || failBucket.resetAt <= now) {
+          // F10 bounded storage: cap entries; sweep expired first, then
+          // evict lowest-count/earliest-expiring (active high-count buckets
+          // are retained). Prevents unbounded map growth from many sources.
+          if (adminFails.size >= ADMIN_FAILS_MAX) {
+            for (const [k, v] of adminFails) if (v.resetAt <= now) adminFails.delete(k);
+            while (adminFails.size >= ADMIN_FAILS_MAX) {
+              let victim = '', vCount = Infinity, vReset = Infinity;
+              for (const [k, v] of adminFails) if (v.count < vCount || (v.count === vCount && v.resetAt < vReset)) { victim = k; vCount = v.count; vReset = v.resetAt; }
+              if (!victim) break;
+              adminFails.delete(victim);
+            }
+          }
+          failBucket = { count: 0, resetAt: now + 60000 }; adminFails.set(adminKey, failBucket);
+        }
         if (failBucket.count >= 5) return json({ error: 'محاولات كثيرة حالياً، يرجى المحاولة لاحقاً.' }, 429);
       }
       const expected = Deno.env.get('FOS_ADMIN_TOKEN') || '';
