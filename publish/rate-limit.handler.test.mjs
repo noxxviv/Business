@@ -276,7 +276,7 @@ check('T27 without source identity failures never lock out correct admin',
     for (let i = 0; i < 1100; i++) {
       const ip = `198.51.${(i >> 8) & 255}.${i & 255}`;
       const r = await postAdmin('wrong-admin-token', ip);
-      if (r.status !== 401) floodOk = false;
+      if (r.status !== 401 && r.status !== 429) floodOk = false; // tracked failure=401, overflow fail-closed=429 (F12)
     }
     const u1fifth = await postAdmin('wrong-admin-token', S1);
     const u1sixth = await postAdmin('wrong-admin-token', S1);
@@ -303,7 +303,7 @@ check('T27 without source identity failures never lock out correct admin',
     for (let i = 0; i < 1100; i++) {
       const ip = `198.51.${(i >> 8) & 255}.${i & 255}`;
       const r = await postAdmin('wrong-admin-token', ip);
-      if (r.status !== 401) u3flood = false;
+      if (r.status !== 401 && r.status !== 429) u3flood = false; // 401 tracked / 429 overflow (F12)
     }
     const u3seq = [];
     for (let i = 0; i < 5; i++) {
@@ -312,6 +312,17 @@ check('T27 without source identity failures never lock out correct admin',
     }
     check('U3 low-count active bucket retained at cap (no counter reset)',
       u3flood && u3seq.join(',') === '401,401,401,401,429', u3seq.join(','));
+
+    // X1 (F12) overflow source: wrong token -> generic 429 (never unlimited
+    // 401 probing), correct token still authenticates (check not skipped),
+    // and the low-count active bucket SLOW above keeps its counter.
+    const XFRESH = '198.51.100.50';
+    const xWrong = await postAdmin('wrong-admin-token', XFRESH);
+    const xRight = await postAdmin(ENV.FOS_ADMIN_TOKEN, XFRESH);
+    const slowAfter = await postAdmin('wrong-admin-token', SLOW); // SLOW already at 429 threshold from U3
+    check('X1 overflow: failure=429 generic, correct token=200, active bucket intact',
+      xWrong.status === 429 && xRight.status === 200 && slowAfter.status === 429,
+      `wrong=${xWrong.status} right=${xRight.status} slow=${slowAfter.status}`);
   } finally {
     Date.now = realNow;
   }

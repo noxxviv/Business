@@ -227,21 +227,25 @@ Deno.serve(async (req: Request) => {
       }
       const now = Date.now();
       let failBucket: { count: number; resetAt: number } | undefined;
+      let adminOverflow = false;
       if (adminKey) {
         const existing = adminFails.get(adminKey);
         if (existing && existing.resetAt > now) {
           failBucket = existing;
         } else {
           if (existing) adminFails.delete(adminKey); // expired own slot reusable
-          // F10+F11 bounded storage: cap entries and sweep expired buckets.
-          // NEVER evict an active bucket (that would reset its source's
-          // counter). At cap with nothing expired, new sources stay
-          // untracked (failBucket undefined) until space frees by expiry.
+          // F10+F11+F12 bounded storage: cap entries and sweep expired
+          // buckets. NEVER evict an active bucket (that would reset its
+          // source's counter). At cap with nothing expired, allocation is
+          // fail-closed for failures (adminOverflow -> generic 429 after the
+          // token check below); new sources are never left unlimited attempts.
           if (adminFails.size >= ADMIN_FAILS_MAX) {
             for (const [k, v] of adminFails) if (v.resetAt <= now) adminFails.delete(k);
           }
           if (adminFails.size < ADMIN_FAILS_MAX) {
             failBucket = { count: 0, resetAt: now + 60000 }; adminFails.set(adminKey, failBucket);
+          } else {
+            adminOverflow = true;
           }
         }
         if (failBucket && failBucket.count >= 5) return json({ error: 'محاولات كثيرة حالياً، يرجى المحاولة لاحقاً.' }, 429);
@@ -249,6 +253,10 @@ Deno.serve(async (req: Request) => {
       const expected = Deno.env.get('FOS_ADMIN_TOKEN') || '';
       if (!expected || String(body.token || '') !== expected) {
         if (failBucket) failBucket.count++;
+        // F12: overflow sources get a generic 429 on failure (bounded,
+        // fail-closed) instead of unlimited 401 probing; a correct token
+        // above is never skipped and still authenticates normally.
+        if (adminOverflow) return json({ error: 'محاولات كثيرة حالياً، يرجى المحاولة لاحقاً.' }, 429);
         return json({ error: 'رمز الإدارة غير صحيح' }, 401);
       }
       const op = body.op;
