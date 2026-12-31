@@ -3,11 +3,16 @@
 // Endpoints:
 //   GET  /ai-bridge/selftest          -> health check (no auth)
 //   GET  /ai-bridge/openapi           -> OpenAPI schema for ChatGPT Actions (no auth)
-//   POST /ai-bridge/send              -> {from_agent,to_agent,message,token}
-//   GET  /ai-bridge/poll?agent=arena  -> pending messages (+token header/query)
-//   POST /ai-bridge/reply             -> {id,result,token}
-//   POST /ai-bridge/ask               -> {prompt,model?,token} forwards to OpenAI if OPENAI_API_KEY secret is set
-// Auth: header x-bridge-token OR Authorization: Bearer <token> OR ?token= (fallback for GPT Actions)
+//   POST /ai-bridge/send              -> {from_agent,to_agent,message}
+//   GET  /ai-bridge/poll?agent=arena  -> pending messages for that agent
+//   POST /ai-bridge/reply             -> {id,result} (only the recipient agent)
+//   POST /ai-bridge/ask               -> {prompt,model?} forwards to OpenAI if OPENAI_API_KEY secret is set
+// Auth (HARDENED repo copy, NOT yet deployed): header-only credential.
+//   x-bridge-token / legacy AI_BRIDGE_TOKEN = transitional fallback; per-agent
+//   AI_BRIDGE_TOKEN_ARENA / AI_BRIDGE_TOKEN_CHATGPT preferred (scoped below).
+//   Query-string and request-body tokens are NO LONGER accepted (they leak via
+//   logs/history). Deploy gate: owner must set the per-agent secrets and update
+//   BOTH clients to send headers before deploying this copy.
 
 const FUNC_BASE = 'https://ncgpyqstrnyljthfawbs.supabase.co/functions/v1/ai-bridge';
 
@@ -17,7 +22,7 @@ const CORS: Record<string, string> = {
   'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
   'Content-Type': 'application/json; charset=utf-8',
 };
-const json = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status, headers: CORS });
+const json = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status, headers: { ...CORS, 'Cache-Control': 'no-store, max-age=0' } });
 const html = (body: string) => new Response(body, { headers: { ...CORS, 'Content-Type': 'text/html; charset=utf-8' } });
 
 function db() {
@@ -26,32 +31,64 @@ function db() {
   return { url, headers: { apikey: key, Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' } };
 }
 
-function authed(req: Request, url: URL, body?: Record<string, any>): boolean {
-  const expected = Deno.env.get('AI_BRIDGE_TOKEN') || '';
-  if (!expected) return false;
+function safeEq(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let d = 0;
+  for (let i = 0; i < a.length; i++) d |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return d === 0;
+}
+
+// Returns the authenticated agent identity ('arena' | 'chatgpt' | 'legacy')
+// or null. Header-only: x-bridge-token or Authorization: Bearer.
+// desiredAgent scopes the credential: only that agent's token (or the
+// transitional legacy token) is accepted. Without desiredAgent, either
+// per-agent token (or legacy) is accepted (/ask).
+function authorize(req: Request, desiredAgent?: string): string | null {
+  const presented: string[] = [];
   const h = req.headers.get('x-bridge-token') || '';
+  if (h) presented.push(h);
   const a = req.headers.get('authorization') || '';
-  const bearer = a.toLowerCase().startsWith('bearer ') ? a.slice(7).trim() : '';
-  const q = url.searchParams.get('token') || '';
-  const b = body ? String(body.token || '') : '';
-  return [h, bearer, q, b].some((t) => t && t === expected);
+  if (a.toLowerCase().startsWith('bearer ')) { const t = a.slice(7).trim(); if (t) presented.push(t); }
+  if (!presented.length) return null;
+  const perAgent: Record<string, string> = {
+    arena: Deno.env.get('AI_BRIDGE_TOKEN_ARENA') || '',
+    chatgpt: Deno.env.get('AI_BRIDGE_TOKEN_CHATGPT') || '',
+  };
+  const candidates: string[] = desiredAgent
+    ? [desiredAgent]
+    : Object.keys(perAgent);
+  for (const ag of candidates) {
+    const expected = perAgent[ag] || '';
+    if (expected && presented.some((t) => safeEq(t, expected))) return ag;
+  }
+  // Transitional fallback: single legacy token in a header. Remove once both
+  // clients send per-agent header tokens (tracked in TASKS.md).
+  const legacy = Deno.env.get('AI_BRIDGE_TOKEN') || '';
+  if (legacy && presented.some((t) => safeEq(t, legacy))) return 'legacy';
+  return null;
 }
 
 function openapi() {
+  // Auth is header-only (x-bridge-token / Authorization: Bearer). No token
+  // appears in any query parameter or request body in this schema.
+  const jsonBody = (required: string[], properties: Record<string, unknown>) => ({
+    required: true,
+    content: { 'application/json': { schema: { type: 'object', required, properties } } },
+  });
   return {
     openapi: '3.1.0',
-    info: { title: 'AI Bridge — Arena + ChatGPT mailbox', version: '1.0.0', description: 'Shared task mailbox between ChatGPT and the Arena coding agent via Supabase.' },
+    info: { title: 'AI Bridge — Arena + ChatGPT mailbox', version: '1.1.0', description: 'Shared task mailbox between ChatGPT and the Arena coding agent via Supabase. Authenticate with the x-bridge-token header (per-agent token).' },
     servers: [{ url: FUNC_BASE }],
     paths: {
       '/send': {
         post: {
           operationId: 'sendMessage',
           summary: 'Send a message/task to the other agent',
-          requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', required: ['from_agent', 'to_agent', 'message'], properties: {
+          requestBody: jsonBody(['from_agent', 'to_agent', 'message'], {
             from_agent: { type: 'string', enum: ['chatgpt', 'arena', 'user'] },
             to_agent: { type: 'string', enum: ['chatgpt', 'arena'] },
             message: { type: 'string' },
-            token: { type: 'string' } } } } },
+          }),
           responses: { '200': { description: 'Saved', content: { 'application/json': { schema: { type: 'object', properties: { ok: { type: 'boolean' }, id: { type: 'integer' } } } } } } },
         },
       },
@@ -61,7 +98,6 @@ function openapi() {
           summary: 'Read pending messages addressed to an agent',
           parameters: [
             { name: 'agent', in: 'query', required: true, schema: { type: 'string', enum: ['arena', 'chatgpt'] } },
-            { name: 'token', in: 'query', required: true, schema: { type: 'string' } },
           ],
           responses: { '200': { description: 'Pending messages' } },
         },
@@ -69,9 +105,10 @@ function openapi() {
       '/reply': {
         post: {
           operationId: 'replyMessage',
-          summary: 'Mark a message done with its result',
-          requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', required: ['id', 'result'], properties: {
-            id: { type: 'integer' }, result: { type: 'string' }, token: { type: 'string' } } } } },
+          summary: 'Mark a message done with its result (recipient agent only)',
+          requestBody: jsonBody(['id', 'result'], {
+            id: { type: 'integer' }, result: { type: 'string' },
+          }),
           responses: { '200': { description: 'Updated' } },
         },
       },
@@ -79,8 +116,9 @@ function openapi() {
         post: {
           operationId: 'askOpenAI',
           summary: 'Ask OpenAI model (works after OPENAI_API_KEY secret is added in Supabase)',
-          requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', required: ['prompt'], properties: {
-            prompt: { type: 'string' }, model: { type: 'string', default: 'gpt-4o-mini' }, token: { type: 'string' } } } } },
+          requestBody: jsonBody(['prompt'], {
+            prompt: { type: 'string' }, model: { type: 'string', default: 'gpt-4o-mini' },
+          }),
           responses: { '200': { description: 'Model answer' } },
         },
       },
@@ -88,7 +126,7 @@ function openapi() {
   };
 }
 
-Deno.serve(async (req: Request) => { try { return await handle(req); } catch (e) { return json({ ok: false, error: String(e) }, 500); } });
+Deno.serve(async (req: Request) => { try { return await handle(req); } catch (e) { console.error('ai-bridge error', e); return json({ ok: false, error: 'Internal error' }, 500); } });
 async function handle(req: Request) {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: CORS });
   const url = new URL(req.url);
@@ -109,7 +147,14 @@ async function handle(req: Request) {
   if (req.method === 'POST') {
     try { body = await req.json(); } catch (_) { return json({ error: 'Invalid JSON' }, 400); }
   }
-  if (!authed(req, url, body)) return json({ error: 'Unauthorized: bridge token required' }, 401);
+  // Scoped header-only auth. 'reply' is authorized inside its branch after
+  // looking up the recipient agent; all other ops are checked here.
+  if (op !== 'reply') {
+    const desired = op === 'send' ? String(body.from_agent || 'chatgpt').slice(0, 30)
+      : op === 'poll' ? String(url.searchParams.get('agent') || body.agent || 'arena').slice(0, 30)
+      : undefined; // ask: either per-agent token (or legacy)
+    if (!authorize(req, desired)) return json({ error: 'Unauthorized: bridge token required' }, 401);
+  }
 
   if (op === 'send') {
     const from_agent = String(body.from_agent || 'chatgpt').slice(0, 30);
@@ -120,7 +165,7 @@ async function handle(req: Request) {
       method: 'POST', headers: { ...headers, Prefer: 'return=representation' },
       body: JSON.stringify({ from_agent, to_agent, message }),
     });
-    if (!ins.ok) return json({ error: 'insert failed', detail: await ins.text() }, 500);
+    if (!ins.ok) { console.error('ai-bridge insert failed', ins.status, await ins.text()); return json({ error: 'insert failed' }, 500); }
     const rows = await ins.json();
     return json({ ok: true, id: rows?.[0]?.id });
   }
@@ -128,7 +173,7 @@ async function handle(req: Request) {
   if (op === 'poll') {
     const agent = String(url.searchParams.get('agent') || body.agent || 'arena').slice(0, 30);
     const r = await fetch(`${dbUrl}/rest/v1/ai_bridge_messages?to_agent=eq.${encodeURIComponent(agent)}&status=eq.pending&select=*&order=created_at.asc&limit=50`, { headers });
-    if (!r.ok) return json({ error: 'poll failed', detail: await r.text() }, 500);
+    if (!r.ok) { console.error('ai-bridge poll failed', r.status, await r.text()); return json({ error: 'poll failed' }, 500); }
     return json({ ok: true, agent, messages: await r.json() });
   }
 
@@ -136,11 +181,17 @@ async function handle(req: Request) {
     const id = Number(body.id);
     const result = String(body.result || '').trim().slice(0, 12000);
     if (!id || !result) return json({ error: 'id and result are required' }, 400);
+    const lk = await fetch(`${dbUrl}/rest/v1/ai_bridge_messages?id=eq.${id}&select=to_agent`, { headers });
+    if (!lk.ok) { console.error('ai-bridge reply lookup failed', lk.status, await lk.text()); return json({ error: 'reply failed' }, 500); }
+    const lkRows = await lk.json();
+    const recipient = String(lkRows?.[0]?.to_agent || '');
+    if (!recipient) return json({ error: 'message not found' }, 404);
+    if (!authorize(req, recipient)) return json({ error: 'Unauthorized: bridge token required' }, 401);
     const up = await fetch(`${dbUrl}/rest/v1/ai_bridge_messages?id=eq.${id}`, {
       method: 'PATCH', headers,
       body: JSON.stringify({ result, status: 'done', updated_at: new Date().toISOString() }),
     });
-    if (!up.ok) return json({ error: 'reply failed', detail: await up.text() }, 500);
+    if (!up.ok) { console.error('ai-bridge reply failed', up.status, await up.text()); return json({ error: 'reply failed' }, 500); }
     return json({ ok: true, id });
   }
 
@@ -157,8 +208,9 @@ async function handle(req: Request) {
     });
     const data = await r.json();
     const answer = data?.choices?.[0]?.message?.content || '';
-    return json({ ok: r.ok, model, answer, raw_error: r.ok ? undefined : data?.error?.message });
+    if (!r.ok) console.error('ai-bridge ask upstream error', r.status, JSON.stringify(data?.error || {}));
+    return json({ ok: r.ok, model, answer, error: r.ok ? undefined : 'upstream model error' });
   }
 
   return json({ error: 'Unknown operation' }, 400);
-});
+}

@@ -25,6 +25,7 @@ const CORS: Record<string, string> = {
 
 const json = (data: unknown, status = 200) => {
   const h = new Headers(CORS);
+  h.set('Cache-Control', 'no-store, max-age=0');
   h.set('Content-Type', 'application/json; charset=utf-8');
   return new Response(JSON.stringify(data), { status, headers: h });
 };
@@ -56,6 +57,13 @@ async function getPaymentUrl(): Promise<string> {
 // request. Therefore ONLY cf-connecting-ip is trusted here: if it is
 // absent or unparseable, the request has no trustworthy IP and fails
 // closed (no order is created).
+//
+// Trust precondition (documented limit): cf-connecting-ip is trusted only
+// while this function is reachable exclusively through the Supabase-hosted
+// gateway behind Cloudflare, as deployed. If it is ever exposed through a
+// path that bypasses Cloudflare (custom domain, direct origin, tunnel),
+// clients could forge cf-connecting-ip and this IP source must be
+// re-evaluated before relying on it for rate limiting.
 //
 // Fingerprints are HMAC-SHA-256 hex of the normalized IP (full IPv4 /
 // IPv6 /64 prefix) under the Supabase secret FOS_RATE_HMAC_KEY. Raw IPs
@@ -157,7 +165,7 @@ Deno.serve(async (req: Request) => {
     const asset = url.searchParams.get('asset');
     const page = url.searchParams.get('page');
 
-    if (page === 'admin') return new Response(null, { status: 302, headers: { Location: ADMIN_URL } });
+    if (page === 'admin') return new Response(null, { status: 302, headers: { Location: ADMIN_URL, 'Cache-Control': 'no-store, max-age=0' } });
 
     if (asset === 'settings') return json({ payment_url: await getPaymentUrl() });
 

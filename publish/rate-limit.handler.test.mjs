@@ -157,5 +157,58 @@ reset();
 res = await postOrder({ 'cf-connecting-ip': '256.1.1.1' });
 check('T18 octet>255 -> 503, no RPC', res.status === 503 && rpcCalls.length === 0);
 
+
+// T19 admin redirect carries no-store (admin page must not be cached)
+reset();
+res = await capturedHandler(new Request('https://fn.test/functions/v1/freelancer-os?page=admin'));
+check('T19 admin redirect -> 302 admin.html + Cache-Control no-store',
+  res.status === 302 && (res.headers.get('location') || '').includes('admin.html') &&
+  (res.headers.get('cache-control') || '').includes('no-store'), `status=${res.status} cc=${res.headers.get('cache-control')}`);
+
+// T20 JSON responses carry no-store
+reset();
+res = await capturedHandler(new Request('https://fn.test/functions/v1/freelancer-os?asset=settings'));
+check('T20 settings JSON -> Cache-Control no-store',
+  res.status === 200 && (res.headers.get('cache-control') || '').includes('no-store'), `cc=${res.headers.get('cache-control')}`);
+
+// T21 upstream DB error body never leaks into the client response
+reset();
+rpcBehavior = '500';
+res = await postOrder({ 'cf-connecting-ip': '203.0.113.7' });
+const t21text = await res.text();
+check('T21 rpc 500 -> generic 503 without upstream detail leak',
+  res.status === 503 && !t21text.includes('db error'), `status=${res.status} body=${t21text}`);
+
+// T22 spoofed XFF is ignored when a valid cf-connecting-ip is present
+reset();
+res = await postOrder({ 'cf-connecting-ip': '203.0.113.7', 'x-forwarded-for': '1.1.1.1' });
+check('T22 XFF spoof ignored, cf fingerprint used',
+  res.status === 200 && rpcCalls[0]?.p_ip_hash === hmac('203.0.113.7'), JSON.stringify(rpcCalls));
+
+// T23 IPv6 equivalent spellings share one /64 fingerprint; other /64 differs
+reset();
+res = await postOrder({ 'cf-connecting-ip': '2001:0db8:0000:0000:0000:ff00:0042:8329' });
+const hA = rpcCalls[0]?.p_ip_hash;
+reset();
+res = await postOrder({ 'cf-connecting-ip': '2001:db8::ff00:42:8329' });
+const hB = rpcCalls[0]?.p_ip_hash;
+reset();
+res = await postOrder({ 'cf-connecting-ip': '2001:db8:0:0:1::1' });
+const hC = rpcCalls[0]?.p_ip_hash;
+reset();
+res = await postOrder({ 'cf-connecting-ip': '2001:db9::1' });
+const hD = rpcCalls[0]?.p_ip_hash;
+check('T23 IPv6 spellings + same-/64 hosts share fingerprint', !!hA && hA === hB && hA === hC, JSON.stringify([hA, hB, hC]));
+check('T23b different /64 yields different fingerprint', !!hD && hD !== hA);
+
+// T24 malformed IPv6 forms -> 503, RPC never called
+reset();
+res = await postOrder({ 'cf-connecting-ip': '2001:db8:::1' });
+const t24a = res.status === 503 && rpcCalls.length === 0;
+reset();
+res = await postOrder({ 'cf-connecting-ip': '::ffff:1.2.3.4' });
+const t24b = res.status === 503 && rpcCalls.length === 0;
+check('T24 malformed IPv6 (triple colon / v4-mapped) -> 503, no RPC', t24a && t24b);
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

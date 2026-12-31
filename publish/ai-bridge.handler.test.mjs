@@ -1,0 +1,132 @@
+// Local handler tests for the HARDENED ai-bridge repo copy (not deployed).
+// Run from repo root:  node publish/ai-bridge.handler.test.mjs
+// Stubs Deno + fetch, imports the real publish/ai-bridge-function.ts.
+// Covers: header-only credential (query/body tokens rejected), per-agent
+// scoping, transitional legacy fallback, generic errors (no detail leak).
+
+const ENV = {
+  SUPABASE_URL: 'https://db.test',
+  SUPABASE_SERVICE_ROLE_KEY: 'test-service-key',
+  AI_BRIDGE_TOKEN: 'legacy-secret-token',
+  AI_BRIDGE_TOKEN_ARENA: 'arena-secret-token',
+  AI_BRIDGE_TOKEN_CHATGPT: 'chatgpt-secret-token',
+  OPENAI_API_KEY: '',
+};
+let capturedHandler = null;
+globalThis.Deno = {
+  serve: (h) => { capturedHandler = h; },
+  env: { get: (k) => (k in ENV ? ENV[k] : '') },
+};
+
+let dbMode = 'ok'; // 'ok' | 'insertFail'
+let replyRecipient = 'chatgpt';
+let dbCalls = [];
+
+globalThis.fetch = async (url, init = {}) => {
+  const u = String(url);
+  dbCalls.push({ url: u, method: init.method || 'GET' });
+  if (u.includes('api.openai.com')) {
+    return new Response(JSON.stringify({ choices: [{ message: { content: 'hi' } }] }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  }
+  if (u.includes('/rest/v1/ai_bridge_messages')) {
+    if ((init.method || 'GET') === 'POST') {
+      if (dbMode === 'insertFail') return new Response('SECRET-DETAIL-insert', { status: 500 });
+      return new Response(JSON.stringify([{ id: 7 }]), { status: 201, headers: { 'Content-Type': 'application/json' } });
+    }
+    if ((init.method || 'GET') === 'PATCH') {
+      return new Response('[]', { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    if (u.includes('select=to_agent')) {
+      return new Response(JSON.stringify([{ to_agent: replyRecipient }]), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    return new Response(JSON.stringify([{ id: 1, from_agent: 'chatgpt', to_agent: 'arena', message: 'hello' }]), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  }
+  return new Response('nf', { status: 404 });
+};
+
+await import('./ai-bridge-function.ts');
+if (!capturedHandler) { console.error('FAIL: handler not captured'); process.exit(1); }
+
+let pass = 0, fail = 0;
+function check(name, cond, extra = '') {
+  if (cond) { pass++; console.log(`PASS ${name}`); }
+  else { fail++; console.log(`FAIL ${name} ${extra}`); }
+}
+function reset() { dbCalls = []; dbMode = 'ok'; replyRecipient = 'chatgpt'; }
+const BASE = 'https://fn.test/functions/v1/ai-bridge';
+async function call(path, { headers = {}, body } = {}) {
+  const req = new Request(BASE + path, {
+    method: body ? 'POST' : 'GET',
+    headers: { 'Content-Type': 'application/json', ...headers },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  return capturedHandler(req);
+}
+const ARENA = { 'x-bridge-token': 'arena-secret-token' };
+const CHATGPT = { 'authorization': 'Bearer chatgpt-secret-token' };
+const LEGACY = { 'x-bridge-token': 'legacy-secret-token' };
+
+// B1 header per-agent token: send as arena works; send claiming chatgpt with arena token fails
+reset();
+let res = await call('?op=send', { headers: ARENA, body: { from_agent: 'arena', to_agent: 'chatgpt', message: 'hi' } });
+check('B1 arena header token sends as arena', res.status === 200, `status=${res.status}`);
+reset();
+res = await call('?op=send', { headers: ARENA, body: { from_agent: 'chatgpt', to_agent: 'arena', message: 'hi' } });
+check('B1b arena token cannot send as chatgpt (scope)', res.status === 401 && dbCalls.length === 0, `status=${res.status}`);
+
+// B2 query-string token rejected even when correct
+reset();
+res = await call('?op=poll&agent=arena&token=arena-secret-token');
+check('B2 query token rejected', res.status === 401 && dbCalls.length === 0, `status=${res.status}`);
+
+// B3 body token rejected even when correct
+reset();
+res = await call('?op=send', { body: { from_agent: 'arena', to_agent: 'chatgpt', message: 'hi', token: 'arena-secret-token' } });
+check('B3 body token rejected', res.status === 401 && dbCalls.length === 0, `status=${res.status}`);
+
+// B4 wrong-scope poll: arena token cannot poll chatgpt inbox; own inbox ok; bearer header works
+reset();
+res = await call('?op=poll&agent=chatgpt', { headers: ARENA });
+check('B4 arena token cannot poll chatgpt inbox', res.status === 401, `status=${res.status}`);
+reset();
+res = await call('?op=poll&agent=arena', { headers: ARENA });
+const b4body = await res.json().catch(() => ({}));
+check('B4b arena polls own inbox via header', res.status === 200 && Array.isArray(b4body.messages), `status=${res.status}`);
+check('B4c poll JSON carries Cache-Control no-store', (res.headers.get('cache-control') || '').includes('no-store'));
+
+// B5 legacy header fallback (transitional): works for send as chatgpt
+reset();
+res = await call('?op=send', { headers: LEGACY, body: { from_agent: 'chatgpt', to_agent: 'arena', message: 'hi' } });
+check('B5 legacy header token transitional fallback', res.status === 200, `status=${res.status}`);
+
+// B6 no credential at all -> 401, DB untouched
+reset();
+res = await call('?op=poll&agent=arena');
+check('B6 missing credential -> 401, no DB call', res.status === 401 && dbCalls.length === 0);
+
+// B7 reply scoping: recipient=chatgpt; arena token rejected, chatgpt bearer ok
+reset(); replyRecipient = 'chatgpt';
+res = await call('?op=reply', { headers: ARENA, body: { id: 7, result: 'done' } });
+check('B7 non-recipient cannot reply', res.status === 401, `status=${res.status}`);
+reset(); replyRecipient = 'chatgpt';
+res = await call('?op=reply', { headers: CHATGPT, body: { id: 7, result: 'done' } });
+check('B7b recipient agent can reply', res.status === 200, `status=${res.status}`);
+
+// B8 DB insert failure -> generic error, upstream detail NOT leaked
+reset(); dbMode = 'insertFail';
+res = await call('?op=send', { headers: ARENA, body: { from_agent: 'arena', to_agent: 'chatgpt', message: 'hi' } });
+const b8text = await res.text();
+check('B8 insert failure generic, no detail leak', res.status === 500 && !b8text.includes('SECRET-DETAIL'), `status=${res.status} body=${b8text}`);
+
+// B9 ask without OPENAI_API_KEY -> 503 (authenticated arena), no DB write
+reset();
+res = await call('?op=ask', { headers: ARENA, body: { prompt: 'hi' } });
+check('B9 ask unconfigured -> 503', res.status === 503, `status=${res.status}`);
+
+// B10 public endpoints remain public and generic
+reset();
+res = await call('?op=selftest');
+check('B10 selftest public', res.status === 200, `status=${res.status}`);
+
+console.log(`\n${pass} passed, ${fail} failed`);
+process.exit(fail ? 1 : 0);
