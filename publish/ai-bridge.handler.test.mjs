@@ -193,6 +193,32 @@ check('C3b PATCH filter requires pending + recipient',
   (lastPatch?.url || '').includes('status=eq.pending') && (lastPatch?.url || '').includes('to_agent=eq.chatgpt'), lastPatch?.url);
 
 
+// E1/E2 (F7) reply pre-auth lookup guard + no existence oracle.
+// NOTE: E2 runs before E1 because E1 deliberately exhausts the shared
+// in-isolate prelookup bucket (10 failures/60s).
+reset(); replyRecipient = 'chatgpt';
+res = await call('?op=reply', { headers: ARENA, body: { id: 7, result: 'x' } });
+const e2a = { s: res.status, b: await res.text() };
+reset(); replyRecipient = '';
+res = await call('?op=reply', { headers: ARENA, body: { id: 999, result: 'x' } });
+const e2b = { s: res.status, b: await res.text() };
+check('E2 unknown id vs unauthorized reply indistinguishable (same 401 body)',
+  e2a.s === 401 && e2b.s === 401 && e2a.b === e2b.b, JSON.stringify([e2a, e2b]));
+
+reset(); replyRecipient = 'chatgpt';
+const replyLookups = () => dbCalls.filter((c) => c.url.includes('select=to_agent')).length;
+let e1saw429 = false, e1before = true;
+for (let i = 0; i < 14; i++) {
+  res = await call('?op=reply', { headers: ARENA, body: { id: 7, result: 'x' } });
+  if (res.status === 429) { e1saw429 = true; break; }
+  if (res.status !== 401) e1before = false;
+}
+const e1lookupsBefore = replyLookups();
+res = await call('?op=reply', { headers: ARENA, body: { id: 7, result: 'x' } });
+check('E1 pre-auth reply lookups capped; 429 stops DB lookup itself',
+  e1saw429 && e1before && res.status === 429 && replyLookups() === e1lookupsBefore,
+  `saw429=${e1saw429} lookups=${replyLookups()}`);
+
 // D1 (F6) auth-failure limiter per (op, scope): 10 failures/60s -> 429
 // (send/arena scope chosen so the ask cost test below starts clean)
 reset();

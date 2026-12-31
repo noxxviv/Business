@@ -226,15 +226,25 @@ async function handle(req: Request) {
     const id = Number(body.id);
     const result = String(body.result || '').trim().slice(0, 12000);
     if (!id || !result) return json({ error: 'id and result are required' }, 400);
+    // F7 pre-auth guard: cap reply attempts that reach the DB lookup per
+    // isolate BEFORE any lookup. The key is fixed (no unverified recipient,
+    // client-supplied IP header, or raw token is trusted/stored here);
+    // failures (bad credential or unknown id) record against it. This is an
+    // explicit in-isolate bound only — not a distributed production limiter.
+    if (overLimit('reply:prelookup', 10, 60000, false)) return json({ error: 'Too many attempts' }, 429);
     const lk = await fetch(`${dbUrl}/rest/v1/ai_bridge_messages?id=eq.${id}&select=to_agent`, { headers });
     if (!lk.ok) { console.error('ai-bridge reply lookup failed', { status: lk.status, id }); return json({ error: 'reply failed' }, 500); }
     const lkRows = await lk.json();
     const recipient = String(lkRows?.[0]?.to_agent || '');
-    if (!recipient) return json({ error: 'message not found' }, 404);
-    const replyFailKey = `authfail:reply:${recipient}`;
+    const replyFailKey = `authfail:reply:${recipient || 'unknown'}`;
+    if (!recipient) {
+      // Unknown id: same generic 401 as unauthorized (no existence oracle).
+      overLimit('reply:prelookup', 10, 60000); overLimit(replyFailKey, 10, 60000);
+      return json({ error: 'Unauthorized: bridge token required' }, 401);
+    }
     if (overLimit(replyFailKey, 10, 60000, false)) return json({ error: 'Too many attempts' }, 429);
     authAgent = authorize(req, recipient);
-    if (!authAgent) { overLimit(replyFailKey, 10, 60000); return json({ error: 'Unauthorized: bridge token required' }, 401); }
+    if (!authAgent) { overLimit('reply:prelookup', 10, 60000); overLimit(replyFailKey, 10, 60000); return json({ error: 'Unauthorized: bridge token required' }, 401); }
     // Single conditional PATCH is atomic: only a still-pending message
     // addressed to the authenticated recipient can transition. The lookup
     // above exists for auth scoping + existence; the to_agent filter
