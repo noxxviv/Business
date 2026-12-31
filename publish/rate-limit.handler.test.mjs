@@ -293,6 +293,25 @@ check('T27 without source identity failures never lock out correct admin',
     const u2sixth = await postAdmin('wrong-admin-token', S1);
     check('U2 expired window resets counter (no stale lockout, sweep-safe)',
       u2ok && u2sixth.status === 429, `sixth=${u2sixth.status}`);
+
+    // U3 (F11) low-count ACTIVE bucket must never be evicted/reset at cap:
+    // SLOW has count=1; after flooding >cap other sources, its next failures
+    // continue from 1 (4x401 then 429) instead of restarting from 0.
+    const SLOW = '198.51.100.40';
+    res = await postAdmin('wrong-admin-token', SLOW);
+    let u3flood = res.status === 401;
+    for (let i = 0; i < 1100; i++) {
+      const ip = `198.51.${(i >> 8) & 255}.${i & 255}`;
+      const r = await postAdmin('wrong-admin-token', ip);
+      if (r.status !== 401) u3flood = false;
+    }
+    const u3seq = [];
+    for (let i = 0; i < 5; i++) {
+      const r = await postAdmin('wrong-admin-token', SLOW);
+      u3seq.push(r.status);
+    }
+    check('U3 low-count active bucket retained at cap (no counter reset)',
+      u3flood && u3seq.join(',') === '401,401,401,401,429', u3seq.join(','));
   } finally {
     Date.now = realNow;
   }

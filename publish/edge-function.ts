@@ -228,23 +228,23 @@ Deno.serve(async (req: Request) => {
       const now = Date.now();
       let failBucket: { count: number; resetAt: number } | undefined;
       if (adminKey) {
-        failBucket = adminFails.get(adminKey);
-        if (!failBucket || failBucket.resetAt <= now) {
-          // F10 bounded storage: cap entries; sweep expired first, then
-          // evict lowest-count/earliest-expiring (active high-count buckets
-          // are retained). Prevents unbounded map growth from many sources.
+        const existing = adminFails.get(adminKey);
+        if (existing && existing.resetAt > now) {
+          failBucket = existing;
+        } else {
+          if (existing) adminFails.delete(adminKey); // expired own slot reusable
+          // F10+F11 bounded storage: cap entries and sweep expired buckets.
+          // NEVER evict an active bucket (that would reset its source's
+          // counter). At cap with nothing expired, new sources stay
+          // untracked (failBucket undefined) until space frees by expiry.
           if (adminFails.size >= ADMIN_FAILS_MAX) {
             for (const [k, v] of adminFails) if (v.resetAt <= now) adminFails.delete(k);
-            while (adminFails.size >= ADMIN_FAILS_MAX) {
-              let victim = '', vCount = Infinity, vReset = Infinity;
-              for (const [k, v] of adminFails) if (v.count < vCount || (v.count === vCount && v.resetAt < vReset)) { victim = k; vCount = v.count; vReset = v.resetAt; }
-              if (!victim) break;
-              adminFails.delete(victim);
-            }
           }
-          failBucket = { count: 0, resetAt: now + 60000 }; adminFails.set(adminKey, failBucket);
+          if (adminFails.size < ADMIN_FAILS_MAX) {
+            failBucket = { count: 0, resetAt: now + 60000 }; adminFails.set(adminKey, failBucket);
+          }
         }
-        if (failBucket.count >= 5) return json({ error: 'محاولات كثيرة حالياً، يرجى المحاولة لاحقاً.' }, 429);
+        if (failBucket && failBucket.count >= 5) return json({ error: 'محاولات كثيرة حالياً، يرجى المحاولة لاحقاً.' }, 429);
       }
       const expected = Deno.env.get('FOS_ADMIN_TOKEN') || '';
       if (!expected || String(body.token || '') !== expected) {
