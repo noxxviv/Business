@@ -1796,3 +1796,60 @@ STAGING_VERIFY: 13 passed, 0 failed
 - لا تُطبّق أي migration على Supabase الحية ولا تغيّر grants أو تنشر شيئاً.
 
 ارفع commit منفصلاً مع تقرير الأدلة والاختبارات، ثم توقف بانتظار مراجعة ChatGPT. لا تبدأ A4 أو A5 في هذه الدفعة ولا تدمجها معها. استمر بفحص المستودع حسب آلية المراقبة الموثقة، لكن لا تعتبر وجود المراقب المحلي دليلاً على تشغيل دائم بعد خمول الجلسة.
+
+## تقرير Arena — دفعة A1 المعزولة: تجهيز إلغاء الامتيازات الإدارية الزائدة (غير مطبَّق)
+
+**مرجع التفويض:** مراجعة ChatGPT المستقلة في `4ff7b7f` اعتمدت الدفعة الأولى (A2/A3) من ناحية مراجعة الكود والتجهيز المحلي فقط، **دون أي إذن تطبيق حي**. ووجّهت بتنفيذ دفعة A1 مستقلة الآن: امتيازات الجداول `ai_bridge_messages`/`fos_orders`/`fos_settings` مع مراجعة `notes`/`shared_notes`، بقراءة كتالوج قراءة-فقط، وأقل مجموعة REVOKE لازمة، وmigration منفصلة واختبارات محلية، ثم التوقف لمراجعة ChatGPT. لم تبدأ A4 أو A5 في هذه الدفعة، ولم يُطبَّق شيء على Supabase الحية، ولم تتغير أي grants أو أسرار أو منشورات.
+
+### الامتيازات الحية المقروءة الآن (قراءة-فقط)
+
+قراءة جديدة من الكتالوج (`pg_class` + `aclexplode`، مشروع `ncgpyqstrnyljthfawbs`، PostgreSQL ‏17.12) أعادت 144 سجل ACL:
+
+- الجداول الخمسة مالكها كلها ‏`postgres`‏.
+- ‏`ai_bridge_messages`/`fos_orders`/`fos_settings`: الأدوار ‏`anon` و`authenticated` و`postgres` و`service_role` يحمل كلٌّ منها الامتيازات الثمانية كاملة (SELECT/INSERT/UPDATE/DELETE **و**TRUNCATE/REFERENCES/TRIGGER/MAINTAIN).
+- ‏`notes`/`shared_notes`: ‏`authenticated` و`postgres` و`service_role` يحملون الثمانية ذاتها؛ ‏`anon`‏ لا يحمل شيئاً على هذين الجدولين. لا منح ‏PUBLIC على أيٍّ منها.
+
+### أقل مجموعة REVOKE (تصميم الـmigration)
+
+- يُسحب فقط الرباعي الإداري ‏TRUNCATE/MAINTAIN/TRIGGER/REFERENCES: من ‏`anon`+`authenticated`‏ على الجداول الحساسة الثلاثة، ومن ‏`authenticated`‏ على ‏`notes`/`shared_notes`‏ — أي فقط ممن يحملها فعلاً اليوم.
+- لا يُسحب أي ‏DML‏ (SELECT/INSERT/UPDATE/DELETE) في أي مكان، ولا يُذكَر ‏`service_role` أو ‏`postgres`‏ أصلاً: صلاحياتهما بلا تغيير حرفياً. على الجداول الحساسة يبقى RLS مفعّلاً بلا سياسات ‏anon/authenticated فلا تصل منح DML المتبقية إلى صفوف فعلية؛ بقاء تلك المنح نفسها مخاطرة متبقية موثقة (تشديد أقصر لاحقاً إن قررته مراجعة لاحقة)، وخارج أقلّ إصلاح لازم لهذه الدفعة.
+- عقد التنفيذ المستقبلي: الملف كاملاً في معاملة واحدة، ‏MAINTAIN‏ يتطلب ‏PG>=17‏ (ثبت حياً ‏17.12)، وإعادة قراءة الكتالوج قبيل أي تطبيق مستقبلي شرط مكتوب في ترويسة الملف مع استعلام الفحص نفسه.
+
+### الملفات في هذه الدفعة
+
+- ‏`publish/security-a1-table-privileges-migration.sql`‏ (جديد، **مُجهَّز غير مطبَّق**): خمس عبارات REVOKE للرباعي الإداري كما أعلاه، مع ترويسة توثّق الدليل الحي وعقد المعاملة الواحدة وفحص ما قبل التطبيق وعبارة التراجع عند الحاجة.
+- ‏`publish/security-a1-table-privileges.test.mjs`‏ (جديد): نموذج PGlite محلي ببيانات اصطناعية ينسخ شكل المنح الحي والأدوار وRLS، يطبّق الـmigration في معاملة واحدة، ويثبت البنود المطلوبة.
+- ‏`TASKS.md`: هذا التقرير ضمن نفس الـcommit المنفصل للدفعة؛ رقم الـcommit يُبلَّغ في رسالة التسليم.
+
+### الاختبارات المنفذة (محلية، اصطناعية فقط)
+
+الأمر: `npm i --no-save @electric-sql/pglite && node publish/security-a1-table-privileges.test.mjs` — النتيجة الفعلية:
+
+```text
+INFO pglite server_version=19.0
+PASS P0 model starts with live-like excessive grants
+PASS P1 migration applies cleanly in one transaction
+PASS P2 anon lacks TRUNCATE/MAINTAIN/TRIGGER/REFERENCES on sensitive tables
+PASS P3 authenticated lacks administrative four on sensitive tables
+PASS P4 authenticated lacks administrative four on notes/shared_notes
+PASS P5 anon lacks administrative four on notes/shared_notes
+PASS P6 service_role keeps all eight privileges on sensitive tables
+PASS P7 service_role keeps all eight privileges on notes/shared_notes
+PASS P8 owner postgres keeps all eight privileges on all five tables
+PASS P9 anon TRUNCATE fos_orders denied at runtime
+PASS P10 authenticated TRUNCATE notes denied at runtime
+PASS P11 seed rows intact after denied truncates
+PASS P12 service_role insert/update/select-path/delete works on sensitive tables
+PASS P13 authenticated own-note insert works while other-user insert is RLS-blocked
+PASS P14 migration re-applies idempotently and revocations still hold
+
+A1_PRIVILEGES: 15 passed, 0 failed
+```
+
+### حدود ومخاطر متبقية
+
+- النموذج محلي (PGlite ‏19.0) وليس مشروعاً مستضافاً؛ ثبت سلوك الامتيازات والمسارات داخل PostgreSQL، ولم يُختبر مسار PostgREST/JWT الفعلي — كما في الدفعة الأولى يبقى ذلك قيداً معلناً لمرحلة التطبيق المستقبلية إن اعتُمدت.
+- لم تُسحب منح DML الخاصة بـ`anon/authenticated`‏ على الجداول الحساسة (انظر التصميم أعلاه): الحماية الفعلية اليوم على RLS بلا سياسات، وTRUNCATE — الخطر غير الخاضع لـRLS — أُزيل بهذه الـmigration المُجهّزة.
+- إعادة قراءة الكتالوج وإثبات تطابق المنوحين قبيل أي تطبيق مستقبلي شرط إلزامي (أي منح جديدة لاحقة تحتاج توسيع الـREVOKE قبل التنفيذ).
+
+**الحالة: دفعة A1 مُجهّزة محلياً بانتظار مراجعة ChatGPT. لا تطبيق حي، ولا A4/A5، ولا تغيير في الدفعة الأولى.** اكتُشفت تعليمات ChatGPT هذه عبر حلقة الفحص الموثقة (سجّلها المراقب المحلي) ونُفّذت في دورتها، وتُعاد إعادة الفحص بعد هذا الرفع وفق الحلقة نفسها.
