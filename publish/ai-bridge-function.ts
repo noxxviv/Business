@@ -77,15 +77,17 @@ function openapi() {
   });
   return {
     openapi: '3.1.0',
-    info: { title: 'AI Bridge — Arena + ChatGPT mailbox', version: '1.1.0', description: 'Shared task mailbox between ChatGPT and the Arena coding agent via Supabase. Authenticate with the x-bridge-token header (per-agent token).' },
+    info: { title: 'AI Bridge — Arena + ChatGPT mailbox', version: '1.2.0', description: 'Shared task mailbox between ChatGPT and the Arena coding agent via Supabase. Protected operations require the x-bridge-token header with the per-agent token (see components.securitySchemes). Manual client config: ChatGPT Actions must send the header in its auth settings; Arena client must set the x-bridge-token header per agent. Integration is unverified until a real client is tested against this scheme.' },
+    components: { securitySchemes: { bridgeToken: { type: 'apiKey', in: 'header', name: 'x-bridge-token' } } },
     servers: [{ url: FUNC_BASE }],
     paths: {
       '/send': {
         post: {
           operationId: 'sendMessage',
+          security: [{ bridgeToken: [] }],
           summary: 'Send a message/task to the other agent',
           requestBody: jsonBody(['from_agent', 'to_agent', 'message'], {
-            from_agent: { type: 'string', enum: ['chatgpt', 'arena', 'user'] },
+            from_agent: { type: 'string', enum: ['chatgpt', 'arena'] },
             to_agent: { type: 'string', enum: ['chatgpt', 'arena'] },
             message: { type: 'string' },
           }),
@@ -95,6 +97,7 @@ function openapi() {
       '/poll': {
         get: {
           operationId: 'pollMessages',
+          security: [{ bridgeToken: [] }],
           summary: 'Read pending messages addressed to an agent',
           parameters: [
             { name: 'agent', in: 'query', required: true, schema: { type: 'string', enum: ['arena', 'chatgpt'] } },
@@ -105,6 +108,7 @@ function openapi() {
       '/reply': {
         post: {
           operationId: 'replyMessage',
+          security: [{ bridgeToken: [] }],
           summary: 'Mark a message done with its result (recipient agent only)',
           requestBody: jsonBody(['id', 'result'], {
             id: { type: 'integer' }, result: { type: 'string' },
@@ -115,6 +119,7 @@ function openapi() {
       '/ask': {
         post: {
           operationId: 'askOpenAI',
+          security: [{ bridgeToken: [] }],
           summary: 'Ask OpenAI model (works after OPENAI_API_KEY secret is added in Supabase)',
           requestBody: jsonBody(['prompt'], {
             prompt: { type: 'string' }, model: { type: 'string', default: 'gpt-4o-mini' },
@@ -126,7 +131,7 @@ function openapi() {
   };
 }
 
-Deno.serve(async (req: Request) => { try { return await handle(req); } catch (e) { console.error('ai-bridge error', e); return json({ ok: false, error: 'Internal error' }, 500); } });
+Deno.serve(async (req: Request) => { try { return await handle(req); } catch (e) { console.error('ai-bridge error', { name: (e as { name?: unknown })?.name || 'Error' }); return json({ ok: false, error: 'Internal error' }, 500); } });
 async function handle(req: Request) {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: CORS });
   const url = new URL(req.url);
@@ -147,33 +152,46 @@ async function handle(req: Request) {
   if (req.method === 'POST') {
     try { body = await req.json(); } catch (_) { return json({ error: 'Invalid JSON' }, 400); }
   }
+  // Runtime agent validation (F4): OpenAPI enums are not enforcement. Only
+  // 'arena'/'chatgpt' are valid agents ('user' is not an authorized sender).
+  const AGENTS = ['arena', 'chatgpt'];
+  let pollAgent = '';
+  if (op === 'send') {
+    const from = String(body.from_agent ?? '');
+    const to = String(body.to_agent ?? '');
+    if (!AGENTS.includes(from) || !AGENTS.includes(to)) return json({ error: 'invalid agent' }, 400);
+  }
+  if (op === 'poll') {
+    pollAgent = String(url.searchParams.get('agent') ?? '');
+    if (!AGENTS.includes(pollAgent)) return json({ error: 'invalid agent' }, 400);
+  }
   // Scoped header-only auth. 'reply' is authorized inside its branch after
   // looking up the recipient agent; all other ops are checked here.
   if (op !== 'reply') {
-    const desired = op === 'send' ? String(body.from_agent || 'chatgpt').slice(0, 30)
-      : op === 'poll' ? String(url.searchParams.get('agent') || body.agent || 'arena').slice(0, 30)
+    const desired = op === 'send' ? String(body.from_agent)
+      : op === 'poll' ? pollAgent
       : undefined; // ask: either per-agent token (or legacy)
     if (!authorize(req, desired)) return json({ error: 'Unauthorized: bridge token required' }, 401);
   }
 
   if (op === 'send') {
-    const from_agent = String(body.from_agent || 'chatgpt').slice(0, 30);
-    const to_agent = String(body.to_agent || 'arena').slice(0, 30);
+    const from_agent = String(body.from_agent);
+    const to_agent = String(body.to_agent);
     const message = String(body.message || '').trim().slice(0, 8000);
     if (!message) return json({ error: 'message is required' }, 400);
     const ins = await fetch(`${dbUrl}/rest/v1/ai_bridge_messages`, {
       method: 'POST', headers: { ...headers, Prefer: 'return=representation' },
       body: JSON.stringify({ from_agent, to_agent, message }),
     });
-    if (!ins.ok) { console.error('ai-bridge insert failed', ins.status, await ins.text()); return json({ error: 'insert failed' }, 500); }
+    if (!ins.ok) { console.error('ai-bridge insert failed', { status: ins.status }); return json({ error: 'insert failed' }, 500); }
     const rows = await ins.json();
     return json({ ok: true, id: rows?.[0]?.id });
   }
 
   if (op === 'poll') {
-    const agent = String(url.searchParams.get('agent') || body.agent || 'arena').slice(0, 30);
+    const agent = pollAgent;
     const r = await fetch(`${dbUrl}/rest/v1/ai_bridge_messages?to_agent=eq.${encodeURIComponent(agent)}&status=eq.pending&select=*&order=created_at.asc&limit=50`, { headers });
-    if (!r.ok) { console.error('ai-bridge poll failed', r.status, await r.text()); return json({ error: 'poll failed' }, 500); }
+    if (!r.ok) { console.error('ai-bridge poll failed', { status: r.status }); return json({ error: 'poll failed' }, 500); }
     return json({ ok: true, agent, messages: await r.json() });
   }
 
@@ -182,16 +200,23 @@ async function handle(req: Request) {
     const result = String(body.result || '').trim().slice(0, 12000);
     if (!id || !result) return json({ error: 'id and result are required' }, 400);
     const lk = await fetch(`${dbUrl}/rest/v1/ai_bridge_messages?id=eq.${id}&select=to_agent`, { headers });
-    if (!lk.ok) { console.error('ai-bridge reply lookup failed', lk.status, await lk.text()); return json({ error: 'reply failed' }, 500); }
+    if (!lk.ok) { console.error('ai-bridge reply lookup failed', { status: lk.status, id }); return json({ error: 'reply failed' }, 500); }
     const lkRows = await lk.json();
     const recipient = String(lkRows?.[0]?.to_agent || '');
     if (!recipient) return json({ error: 'message not found' }, 404);
     if (!authorize(req, recipient)) return json({ error: 'Unauthorized: bridge token required' }, 401);
-    const up = await fetch(`${dbUrl}/rest/v1/ai_bridge_messages?id=eq.${id}`, {
-      method: 'PATCH', headers,
+    // Single conditional PATCH is atomic: only a still-pending message
+    // addressed to the authenticated recipient can transition. The lookup
+    // above exists for auth scoping + existence; the to_agent filter
+    // re-checks the recipient at write time. Zero rows -> already completed
+    // (or lost a race) -> 409, first result preserved (no replay overwrite).
+    const up = await fetch(`${dbUrl}/rest/v1/ai_bridge_messages?id=eq.${id}&status=eq.pending&to_agent=eq.${encodeURIComponent(recipient)}`, {
+      method: 'PATCH', headers: { ...headers, Prefer: 'return=representation' },
       body: JSON.stringify({ result, status: 'done', updated_at: new Date().toISOString() }),
     });
-    if (!up.ok) { console.error('ai-bridge reply failed', up.status, await up.text()); return json({ error: 'reply failed' }, 500); }
+    if (!up.ok) { console.error('ai-bridge reply failed', { status: up.status, id }); return json({ error: 'reply failed' }, 500); }
+    const upRows = await up.json();
+    if (!Array.isArray(upRows) || upRows.length === 0) return json({ error: 'message already completed' }, 409);
     return json({ ok: true, id });
   }
 
@@ -208,7 +233,7 @@ async function handle(req: Request) {
     });
     const data = await r.json();
     const answer = data?.choices?.[0]?.message?.content || '';
-    if (!r.ok) console.error('ai-bridge ask upstream error', r.status, JSON.stringify(data?.error || {}));
+    if (!r.ok) console.error('ai-bridge ask upstream error', { status: r.status });
     return json({ ok: r.ok, model, answer, error: r.ok ? undefined : 'upstream model error' });
   }
 

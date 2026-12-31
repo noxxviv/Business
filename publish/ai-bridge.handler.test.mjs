@@ -20,6 +20,7 @@ globalThis.Deno = {
 
 let dbMode = 'ok'; // 'ok' | 'insertFail'
 let replyRecipient = 'chatgpt';
+let replyCompleted = false, storedResult = '', lastPatch = null;
 let dbCalls = [];
 
 globalThis.fetch = async (url, init = {}) => {
@@ -34,7 +35,12 @@ globalThis.fetch = async (url, init = {}) => {
       return new Response(JSON.stringify([{ id: 7 }]), { status: 201, headers: { 'Content-Type': 'application/json' } });
     }
     if ((init.method || 'GET') === 'PATCH') {
-      return new Response('[]', { status: 200, headers: { 'Content-Type': 'application/json' } });
+      lastPatch = { url: u, body: init.body ? JSON.parse(init.body) : null };
+      if (!u.includes('status=eq.pending')) return new Response('[]', { status: 200, headers: { 'Content-Type': 'application/json' } });
+      if (replyCompleted) return new Response('[]', { status: 200, headers: { 'Content-Type': 'application/json' } });
+      replyCompleted = true;
+      storedResult = lastPatch.body?.result || '';
+      return new Response(JSON.stringify([{ id: 7, status: 'done' }]), { status: 200, headers: { 'Content-Type': 'application/json' } });
     }
     if (u.includes('select=to_agent')) {
       return new Response(JSON.stringify([{ to_agent: replyRecipient }]), { status: 200, headers: { 'Content-Type': 'application/json' } });
@@ -44,6 +50,9 @@ globalThis.fetch = async (url, init = {}) => {
   return new Response('nf', { status: 404 });
 };
 
+let errorLogs = [];
+console.error = (...args) => { errorLogs.push(args.map((a) => { try { return typeof a === 'string' ? a : JSON.stringify(a); } catch { return String(a); } }).join(' ')); };
+
 await import('./ai-bridge-function.ts');
 if (!capturedHandler) { console.error('FAIL: handler not captured'); process.exit(1); }
 
@@ -52,7 +61,7 @@ function check(name, cond, extra = '') {
   if (cond) { pass++; console.log(`PASS ${name}`); }
   else { fail++; console.log(`FAIL ${name} ${extra}`); }
 }
-function reset() { dbCalls = []; dbMode = 'ok'; replyRecipient = 'chatgpt'; }
+function reset() { dbCalls = []; dbMode = 'ok'; replyRecipient = 'chatgpt'; replyCompleted = false; storedResult = ''; lastPatch = null; errorLogs = []; }
 const BASE = 'https://fn.test/functions/v1/ai-bridge';
 async function call(path, { headers = {}, body } = {}) {
   const req = new Request(BASE + path, {
@@ -117,6 +126,7 @@ reset(); dbMode = 'insertFail';
 res = await call('?op=send', { headers: ARENA, body: { from_agent: 'arena', to_agent: 'chatgpt', message: 'hi' } });
 const b8text = await res.text();
 check('B8 insert failure generic, no detail leak', res.status === 500 && !b8text.includes('SECRET-DETAIL'), `status=${res.status} body=${b8text}`);
+check('B8b SECRET-DETAIL absent from captured server logs', !errorLogs.join('\n').includes('SECRET-DETAIL'), errorLogs.join('|'));
 
 // B9 ask without OPENAI_API_KEY -> 503 (authenticated arena), no DB write
 reset();
@@ -127,6 +137,47 @@ check('B9 ask unconfigured -> 503', res.status === 503, `status=${res.status}`);
 reset();
 res = await call('?op=selftest');
 check('B10 selftest public', res.status === 200, `status=${res.status}`);
+
+
+// C1 (F3) OpenAPI security scheme: protected ops only, no token params/bodies
+reset();
+res = await call('?op=openapi');
+const spec = await res.json();
+const scheme = spec.components?.securitySchemes?.bridgeToken;
+check('C1 OpenAPI bridgeToken apiKey-header scheme',
+  scheme?.type === 'apiKey' && scheme?.in === 'header' && scheme?.name === 'x-bridge-token', JSON.stringify(scheme));
+const protOps = [spec.paths?.['/send']?.post, spec.paths?.['/poll']?.get, spec.paths?.['/reply']?.post, spec.paths?.['/ask']?.post];
+check('C1b all protected ops carry security requirement',
+  protOps.every((o) => JSON.stringify(o?.security) === '[{"bridgeToken":[]}]'), JSON.stringify(protOps.map((o) => o?.security)));
+check('C1c no "token" property anywhere in paths', !/"token"\s*:/.test(JSON.stringify(spec.paths)));
+check('C1d poll parameters contain only agent',
+  (spec.paths?.['/poll']?.get?.parameters || []).map((p) => p.name).join(',') === 'agent');
+check('C1e from_agent enum excludes user (runtime-validated set)',
+  !(spec.paths?.['/send']?.post?.requestBody?.content?.['application/json']?.schema?.properties?.from_agent?.enum || []).includes('user'));
+
+// C2 (F4) runtime agent validation -> 400, DB never called
+reset();
+res = await call('?op=send', { headers: ARENA, body: { from_agent: 'eve', to_agent: 'chatgpt', message: 'hi' } });
+check('C2 invalid from_agent -> 400, no DB call', res.status === 400 && dbCalls.length === 0, `status=${res.status}`);
+reset();
+res = await call('?op=send', { headers: ARENA, body: { from_agent: 'arena', to_agent: 'eve', message: 'hi' } });
+check('C2b invalid to_agent -> 400, no DB call', res.status === 400 && dbCalls.length === 0, `status=${res.status}`);
+reset();
+res = await call('?op=poll&agent=eve', { headers: ARENA });
+check('C2c invalid poll agent -> 400, no DB call', res.status === 400 && dbCalls.length === 0, `status=${res.status}`);
+reset();
+res = await call('?op=poll', { headers: ARENA });
+check('C2d missing poll agent -> 400, no DB call', res.status === 400 && dbCalls.length === 0, `status=${res.status}`);
+
+// C3 (F5) reply replay: second reply -> 409, first result preserved
+reset(); replyRecipient = 'chatgpt';
+res = await call('?op=reply', { headers: CHATGPT, body: { id: 7, result: 'first' } });
+const c3first = res.status;
+res = await call('?op=reply', { headers: CHATGPT, body: { id: 7, result: 'second' } });
+check('C3 replay -> 409 and first result preserved',
+  c3first === 200 && res.status === 409 && storedResult === 'first', `first=${c3first} second=${res.status} stored=${storedResult}`);
+check('C3b PATCH filter requires pending + recipient',
+  (lastPatch?.url || '').includes('status=eq.pending') && (lastPatch?.url || '').includes('to_agent=eq.chatgpt'), lastPatch?.url);
 
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);
