@@ -140,7 +140,22 @@ check('M1 update policy requires owned note',
   pol?.with_check || 'missing');
 const fnDef = Number((await db.query(
   "select count(*)::int c from pg_proc p join pg_namespace n on n.oid=p.pronamespace where n.nspname='public' and p.proname='note_shared_with_me' and pg_get_functiondef(p.oid) like '%s.owner_id = n.user_id%'")).rows[0].c);
-check('M1 helper requires owner match', fnDef === 1);
+const execPrivs = (await db.query(`
+  select has_function_privilege('anon', 'public.note_shared_with_me(uuid)', 'EXECUTE') as anon_exec,
+         has_function_privilege('authenticated', 'public.note_shared_with_me(uuid)', 'EXECUTE') as auth_exec,
+         has_function_privilege('service_role', 'public.note_shared_with_me(uuid)', 'EXECUTE') as service_exec
+`)).rows[0];
+const anonExecBlocked = await mustThrow(() =>
+  asRole('anon', null, async () => {
+    await db.query('select public.note_shared_with_me($1) as v', [NOTE_A]);
+  }));
+const cHelper = await asRole('authenticated', C, async () =>
+  (await db.query('select public.note_shared_with_me($1) as v', [NOTE_A])).rows[0].v);
+const rHelper = await asRole('authenticated', R, async () =>
+  (await db.query('select public.note_shared_with_me($1) as v', [NOTE_A])).rows[0].v);
+check('M1 helper requires owner match + EXECUTE scope',
+  fnDef === 1 && execPrivs.anon_exec === false && execPrivs.auth_exec === true && execPrivs.service_exec === true && anonExecBlocked && cHelper === true && rHelper === false,
+  JSON.stringify(execPrivs));
 const fk = Number((await db.query(
   "select count(*)::int c from pg_constraint where conname='shared_notes_note_owner_fk'")).rows[0].c);
 check('M1 composite FK present', fk === 1);
