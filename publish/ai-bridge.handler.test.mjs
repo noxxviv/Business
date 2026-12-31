@@ -219,6 +219,23 @@ check('E1 pre-auth reply lookups capped; 429 stops DB lookup itself',
   e1saw429 && e1before && res.status === 429 && replyLookups() === e1lookupsBefore,
   `saw429=${e1saw429} lookups=${replyLookups()}`);
 
+// G1 (F9) per-source reply budget: source A exhausts its own prelookup
+// bucket (429, lookup stops) while independent source B can still reply.
+reset(); replyRecipient = 'chatgpt';
+const SRC_A = { 'x-bridge-token': 'wrong-token', 'cf-connecting-ip': '203.0.113.10' };
+let g429 = false;
+for (let i = 0; i < 14; i++) {
+  res = await call('?op=reply', { headers: SRC_A, body: { id: 7, result: 'x' } });
+  if (res.status === 429) { g429 = true; break; }
+}
+const gLookups = replyLookups();
+res = await call('?op=reply', { headers: SRC_A, body: { id: 7, result: 'x' } });
+const gAStopped = res.status === 429 && replyLookups() === gLookups;
+res = await call('?op=reply', { headers: { ...CHATGPT, 'cf-connecting-ip': '203.0.113.20' }, body: { id: 7, result: 'from-b' } });
+check('G1 source A exhausted+lookup stopped; independent source B reply succeeds',
+  g429 && gAStopped && res.status === 200 && storedResult === 'from-b',
+  `g429=${g429} stopped=${gAStopped} B=${res.status} stored=${storedResult}`);
+
 // D1 (F6) auth-failure limiter per (op, scope): 10 failures/60s -> 429
 // (send/arena scope chosen so the ask cost test below starts clean)
 reset();

@@ -42,13 +42,45 @@ function db() {
 // batch). Identity: authenticated agent where available, otherwise the
 // (op, agent-scope) being attempted. No tokens or IPs are stored.
 const buckets = new Map<string, { count: number; resetAt: number }>();
+const BUCKETS_MAX = 1024;
+function pruneBuckets(now: number): void {
+  // Bounded storage: expired buckets are deleted first; if still at the cap,
+  // evict the lowest-count (then earliest-expiring) bucket. Requires >1024
+  // simultaneously active keys to ever evict a live bucket (documented bound).
+  for (const [k, v] of buckets) if (v.resetAt <= now) buckets.delete(k);
+  while (buckets.size >= BUCKETS_MAX) {
+    let victim = '', vCount = Infinity, vReset = Infinity;
+    for (const [k, v] of buckets) if (v.count < vCount || (v.count === vCount && v.resetAt < vReset)) { victim = k; vCount = v.count; vReset = v.resetAt; }
+    if (!victim) break;
+    buckets.delete(victim);
+  }
+}
 function overLimit(key: string, limit: number, windowMs: number, record = true): boolean {
   const now = Date.now();
   let b = buckets.get(key);
-  if (!b || b.resetAt <= now) { b = { count: 0, resetAt: now + windowMs }; buckets.set(key, b); }
+  if (!b || b.resetAt <= now) {
+    if (buckets.size >= BUCKETS_MAX) pruneBuckets(now);
+    b = { count: 0, resetAt: now + windowMs }; buckets.set(key, b);
+  }
   if (b.count >= limit) return true;
   if (record) b.count++;
   return false;
+}
+
+// F9 reply source bucket key: SHA-256 fingerprint of the platform-supplied
+// cf-connecting-ip (trusted only under the documented hosting precondition:
+// this function reachable solely via the Supabase gateway behind
+// Cloudflare; X-Forwarded-For is never used). Raw IP is never stored.
+// Callers without that header share an 'unknown' bucket — a bounded,
+// documented fallback, not a trusted identity.
+async function replySourceKey(req: Request): Promise<string> {
+  const raw = (req.headers.get('cf-connecting-ip') || '').trim();
+  if (raw && raw.length <= 45 && /^[0-9a-fA-F:.]+$/.test(raw) && (raw.includes('.') || raw.includes(':'))) {
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(raw));
+    const fp = Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, '0')).join('');
+    return `reply:prelookup:${fp}`;
+  }
+  return 'reply:prelookup:unknown';
 }
 
 function safeEq(a: string, b: string): boolean {
@@ -226,25 +258,26 @@ async function handle(req: Request) {
     const id = Number(body.id);
     const result = String(body.result || '').trim().slice(0, 12000);
     if (!id || !result) return json({ error: 'id and result are required' }, 400);
-    // F7 pre-auth guard: cap reply attempts that reach the DB lookup per
-    // isolate BEFORE any lookup. The key is fixed (no unverified recipient,
-    // client-supplied IP header, or raw token is trusted/stored here);
-    // failures (bad credential or unknown id) record against it. This is an
-    // explicit in-isolate bound only — not a distributed production limiter.
-    if (overLimit('reply:prelookup', 10, 60000, false)) return json({ error: 'Too many attempts' }, 429);
+    // F7+F9 pre-auth guard: cap reply attempts reaching the DB lookup BEFORE
+    // any lookup, bucketed PER SOURCE (replySourceKey) so one source cannot
+    // consume everyone's reply budget. Failures (bad credential or unknown
+    // id) record against the caller's bucket. In-isolate bound only — not a
+    // distributed production limiter.
+    const preKey = await replySourceKey(req);
+    if (overLimit(preKey, 10, 60000, false)) return json({ error: 'Too many attempts' }, 429);
     const lk = await fetch(`${dbUrl}/rest/v1/ai_bridge_messages?id=eq.${id}&select=to_agent`, { headers });
     if (!lk.ok) { console.error('ai-bridge reply lookup failed', { status: lk.status, id }); return json({ error: 'reply failed' }, 500); }
     const lkRows = await lk.json();
     const recipient = String(lkRows?.[0]?.to_agent || '');
-    const replyFailKey = `authfail:reply:${recipient || 'unknown'}`;
+    const replyFailKey = `authfail:reply:${preKey}:${recipient || 'unknown'}`;
     if (!recipient) {
       // Unknown id: same generic 401 as unauthorized (no existence oracle).
-      overLimit('reply:prelookup', 10, 60000); overLimit(replyFailKey, 10, 60000);
+      overLimit(preKey, 10, 60000); overLimit(replyFailKey, 10, 60000);
       return json({ error: 'Unauthorized: bridge token required' }, 401);
     }
     if (overLimit(replyFailKey, 10, 60000, false)) return json({ error: 'Too many attempts' }, 429);
     authAgent = authorize(req, recipient);
-    if (!authAgent) { overLimit('reply:prelookup', 10, 60000); overLimit(replyFailKey, 10, 60000); return json({ error: 'Unauthorized: bridge token required' }, 401); }
+    if (!authAgent) { overLimit(preKey, 10, 60000); overLimit(replyFailKey, 10, 60000); return json({ error: 'Unauthorized: bridge token required' }, 401); }
     // Single conditional PATCH is atomic: only a still-pending message
     // addressed to the authenticated recipient can transition. The lookup
     // above exists for auth scoping + existence; the to_agent filter
