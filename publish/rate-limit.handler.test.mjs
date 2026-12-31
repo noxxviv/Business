@@ -215,10 +215,12 @@ check('T24 malformed IPv6 (triple colon / v4-mapped) -> 503, no RPC', t24a && t2
 
 
 // T25 (F6) correct admin token works (run before failures burn the bucket)
-async function postAdmin(token) {
+async function postAdmin(token, cfIp) {
+  const headers = { 'Content-Type': 'application/json' };
+  if (cfIp) headers['cf-connecting-ip'] = cfIp;
   const req = new Request('https://fn.test/functions/v1/freelancer-os', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers,
     body: JSON.stringify({ action: 'admin', op: 'get', token }),
   });
   return capturedHandler(req);
@@ -229,16 +231,31 @@ let t25body = {};
 try { t25body = await res.json(); } catch (_) {}
 check('T25 correct admin token -> 200 ok', res.status === 200 && t25body.ok === true, `status=${res.status}`);
 
-// T26 (F6) 5 failed admin attempts -> generic 429 afterwards (in-isolate design)
+// T26 (F8) per-source limit: source A exhausts its own bucket (401 x5 then
+// generic 429) while an independent source B with the CORRECT token is NOT
+// locked out. (Replaces the old global-bucket T26, which locked everyone.)
 let t26ok = true;
 for (let i = 0; i < 5; i++) {
-  const r = await postAdmin('wrong-admin-token');
+  const r = await postAdmin('wrong-admin-token', '198.51.100.10');
   if (r.status !== 401) t26ok = false;
 }
-res = await postAdmin('wrong-admin-token');
+res = await postAdmin('wrong-admin-token', '198.51.100.10');
 const t26text = await res.text();
-check('T26 admin failures -> 401 x5 then generic 429', t26ok && res.status === 429 && !t26text.includes('wrong-admin-token'),
-  `status=${res.status} body=${t26text}`);
+const t26b = await postAdmin(ENV.FOS_ADMIN_TOKEN, '198.51.100.20');
+check('T26 source A -> 401 x5 then 429; source B correct token still 200',
+  t26ok && res.status === 429 && !t26text.includes('wrong-admin-token') && t26b.status === 200,
+  `A=${res.status} B=${t26b.status}`);
+
+// T27 (F8) no trusted source identity (no cf-connecting-ip): NO lockout is
+// applied (documented fail-open for availability; global lockout refused).
+let t27ok = true;
+for (let i = 0; i < 6; i++) {
+  const r = await postAdmin('wrong-admin-token');
+  if (r.status !== 401) t27ok = false;
+}
+res = await postAdmin(ENV.FOS_ADMIN_TOKEN);
+check('T27 without source identity failures never lock out correct admin',
+  t27ok && res.status === 200, `last=${res.status}`);
 
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

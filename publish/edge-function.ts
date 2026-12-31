@@ -157,13 +157,19 @@ async function createOrderAtomic(
   }
 }
 
-// In-isolate admin auth-failure limiter (F6 repo design, unpublished):
-// 5 failed admin-token attempts / 60s per isolate -> generic 429, checked
-// before the token compare (even a correct token waits out the window).
-// Identity is the fixed admin scope; no token or IP is stored. Counters
-// reset on cold start and are not shared across isolates — a production
-// limiter needs a shared store (future migration-gated batch).
-const adminFail = { count: 0, resetAt: 0 };
+// In-isolate PER-SOURCE admin auth-failure limiter (F8 repo design,
+// unpublished): 5 failed admin-token attempts / 60s per source identity ->
+// generic 429, checked before the token compare. The bucket key is the
+// HMAC fingerprint of the platform-supplied cf-connecting-ip under
+// FOS_RATE_HMAC_KEY (same trust precondition as order rate limiting); no
+// raw IP or token is stored. A GLOBAL bucket is deliberately NOT used: it
+// would let any visitor lock the admin out for everyone. Without a trusted
+// source identity (missing/short HMAC secret or absent/invalid
+// cf-connecting-ip) NO lockout is applied — production-grade limiting needs
+// a shared store (separate migration-gated batch). Counters are per-isolate
+// and reset on cold start.
+
+const adminFails = new Map<string, { count: number; resetAt: number }>();
 
 Deno.serve(async (req: Request) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: CORS });
@@ -212,12 +218,22 @@ Deno.serve(async (req: Request) => {
     }
 
     if (body.action === 'admin') {
+      let adminKey = '';
+      const rateSecret = Deno.env.get('FOS_RATE_HMAC_KEY') || '';
+      const srcIp = clientIp(req);
+      if (srcIp && new TextEncoder().encode(rateSecret).length >= 32) {
+        adminKey = await ipFingerprint(srcIp, rateSecret);
+      }
       const now = Date.now();
-      if (adminFail.resetAt <= now) { adminFail.count = 0; adminFail.resetAt = now + 60000; }
-      if (adminFail.count >= 5) return json({ error: 'محاولات كثيرة حالياً، يرجى المحاولة لاحقاً.' }, 429);
+      let failBucket: { count: number; resetAt: number } | undefined;
+      if (adminKey) {
+        failBucket = adminFails.get(adminKey);
+        if (!failBucket || failBucket.resetAt <= now) { failBucket = { count: 0, resetAt: now + 60000 }; adminFails.set(adminKey, failBucket); }
+        if (failBucket.count >= 5) return json({ error: 'محاولات كثيرة حالياً، يرجى المحاولة لاحقاً.' }, 429);
+      }
       const expected = Deno.env.get('FOS_ADMIN_TOKEN') || '';
       if (!expected || String(body.token || '') !== expected) {
-        adminFail.count++;
+        if (failBucket) failBucket.count++;
         return json({ error: 'رمز الإدارة غير صحيح' }, 401);
       }
       const op = body.op;
