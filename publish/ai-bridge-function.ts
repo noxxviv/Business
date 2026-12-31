@@ -43,23 +43,22 @@ function db() {
 // (op, agent-scope) being attempted. No tokens or IPs are stored.
 const buckets = new Map<string, { count: number; resetAt: number }>();
 const BUCKETS_MAX = 1024;
-function pruneBuckets(now: number): void {
-  // Bounded storage: expired buckets are deleted first; if still at the cap,
-  // evict the lowest-count (then earliest-expiring) bucket. Requires >1024
-  // simultaneously active keys to ever evict a live bucket (documented bound).
+function pruneExpiredBuckets(now: number): void {
   for (const [k, v] of buckets) if (v.resetAt <= now) buckets.delete(k);
-  while (buckets.size >= BUCKETS_MAX) {
-    let victim = '', vCount = Infinity, vReset = Infinity;
-    for (const [k, v] of buckets) if (v.count < vCount || (v.count === vCount && v.resetAt < vReset)) { victim = k; vCount = v.count; vReset = v.resetAt; }
-    if (!victim) break;
-    buckets.delete(victim);
-  }
 }
 function overLimit(key: string, limit: number, windowMs: number, record = true): boolean {
   const now = Date.now();
   let b = buckets.get(key);
   if (!b || b.resetAt <= now) {
-    if (buckets.size >= BUCKETS_MAX) pruneBuckets(now);
+    const isNewKey = !b;
+    if (b) buckets.delete(key); // expired own slot is reusable
+    if (isNewKey && buckets.size >= BUCKETS_MAX) {
+      pruneExpiredBuckets(now);
+      // F11 overflow policy: NEVER evict an active bucket (that would reset
+      // its source's counter). New sources beyond the cap stay untracked
+      // until space frees via expiry; existing buckets keep their counts.
+      if (buckets.size >= BUCKETS_MAX) return false;
+    }
     b = { count: 0, resetAt: now + windowMs }; buckets.set(key, b);
   }
   if (b.count >= limit) return true;

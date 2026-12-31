@@ -259,5 +259,28 @@ for (let i = 0; i < 21; i++) {
 check('D2 ask limited to 20/min per agent then 429', askOk === 20 && askLast === 429, `ok=${askOk} last=${askLast}`);
 ENV.OPENAI_API_KEY = '';
 
+// V1 placed after D2: its flood intentionally saturates the bucket map
+// (overflow-untracked policy), which would otherwise starve earlier tests.
+// V1 (F11) low-count reply source bucket is never evicted/reset at cap:
+// IP_L has 1 failure; after flooding the bucket map with other sources its
+// counter continues from 1 (9x401 then 429) instead of restarting.
+reset(); replyRecipient = 'chatgpt';
+const IP_L = '203.0.113.99';
+const wrongFrom = (ip) => call('?op=reply', { headers: { 'x-bridge-token': 'wrong-token', 'cf-connecting-ip': ip }, body: { id: 7, result: 'x' } });
+res = await wrongFrom(IP_L);
+let v1flood = res.status === 401;
+for (let i = 0; i < 700; i++) {
+  const ip = `203.0.${(i >> 8) & 255}.${i & 255}`;
+  const r = await wrongFrom(ip);
+  if (r.status !== 401) v1flood = false;
+}
+const v1seq = [];
+for (let i = 0; i < 10; i++) {
+  const r = await wrongFrom(IP_L);
+  v1seq.push(r.status);
+}
+check('V1 low-count reply bucket retained at cap (no counter reset)',
+  v1flood && v1seq.join(',') === '401,401,401,401,401,401,401,401,401,429', v1seq.join(','));
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);
