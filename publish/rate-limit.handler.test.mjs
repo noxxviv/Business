@@ -30,6 +30,9 @@ globalThis.fetch = async (url, init = {}) => {
     if (rpcBehavior === 'limited') return new Response(JSON.stringify([{ status: 'limited', order_code: null }]), { status: 200, headers: { 'Content-Type': 'application/json' } });
     return new Response(JSON.stringify([{ status: 'created', order_code: 'FOS-TEST01' }]), { status: 200, headers: { 'Content-Type': 'application/json' } });
   }
+  if (u.includes('/rest/v1/fos_orders')) {
+    return new Response(JSON.stringify([]), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  }
   if (u.includes('/rest/v1/fos_settings')) {
     return new Response(JSON.stringify([{ value: '' }]), { status: 200, headers: { 'Content-Type': 'application/json' } });
   }
@@ -209,6 +212,33 @@ reset();
 res = await postOrder({ 'cf-connecting-ip': '::ffff:1.2.3.4' });
 const t24b = res.status === 503 && rpcCalls.length === 0;
 check('T24 malformed IPv6 (triple colon / v4-mapped) -> 503, no RPC', t24a && t24b);
+
+
+// T25 (F6) correct admin token works (run before failures burn the bucket)
+async function postAdmin(token) {
+  const req = new Request('https://fn.test/functions/v1/freelancer-os', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'admin', op: 'get', token }),
+  });
+  return capturedHandler(req);
+}
+reset();
+res = await postAdmin(ENV.FOS_ADMIN_TOKEN);
+let t25body = {};
+try { t25body = await res.json(); } catch (_) {}
+check('T25 correct admin token -> 200 ok', res.status === 200 && t25body.ok === true, `status=${res.status}`);
+
+// T26 (F6) 5 failed admin attempts -> generic 429 afterwards (in-isolate design)
+let t26ok = true;
+for (let i = 0; i < 5; i++) {
+  const r = await postAdmin('wrong-admin-token');
+  if (r.status !== 401) t26ok = false;
+}
+res = await postAdmin('wrong-admin-token');
+const t26text = await res.text();
+check('T26 admin failures -> 401 x5 then generic 429', t26ok && res.status === 429 && !t26text.includes('wrong-admin-token'),
+  `status=${res.status} body=${t26text}`);
 
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

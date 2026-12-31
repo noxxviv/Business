@@ -8,11 +8,14 @@
 //   POST /ai-bridge/reply             -> {id,result} (only the recipient agent)
 //   POST /ai-bridge/ask               -> {prompt,model?} forwards to OpenAI if OPENAI_API_KEY secret is set
 // Auth (HARDENED repo copy, NOT yet deployed): header-only credential.
-//   x-bridge-token / legacy AI_BRIDGE_TOKEN = transitional fallback; per-agent
-//   AI_BRIDGE_TOKEN_ARENA / AI_BRIDGE_TOKEN_CHATGPT preferred (scoped below).
-//   Query-string and request-body tokens are NO LONGER accepted (they leak via
-//   logs/history). Deploy gate: owner must set the per-agent secrets and update
-//   BOTH clients to send headers before deploying this copy.
+//   Per-agent AI_BRIDGE_TOKEN_ARENA / AI_BRIDGE_TOKEN_CHATGPT (scoped below).
+//   Legacy AI_BRIDGE_TOKEN is DISABLED by default in this copy; it is accepted
+//   only when AI_BRIDGE_ALLOW_LEGACY_TOKEN=1 is explicitly set (transitional
+//   migration aid, must be removed/unset once both clients send per-agent
+//   header tokens). Query-string and request-body tokens are NOT accepted
+//   (they leak via logs/history). Deploy gate: owner must set the per-agent
+//   secrets (names only here) and update BOTH clients to send headers before
+//   deploying this copy; do not carry the legacy flag into steady state.
 
 const FUNC_BASE = 'https://ncgpyqstrnyljthfawbs.supabase.co/functions/v1/ai-bridge';
 
@@ -29,6 +32,23 @@ function db() {
   const url = Deno.env.get('SUPABASE_URL') || '';
   const key = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || '';
   return { url, headers: { apikey: key, Authorization: 'Bearer ' + key, 'Content-Type': 'application/json' } };
+}
+
+// In-isolate attempt/cost limiter (F6 repo design, unpublished).
+// LIMIT: counters live in this isolate's memory only — they reset on cold
+// start and are not shared across isolates/regions, so this slows online
+// guessing and caps /ask cost per isolate but is NOT a distributed proof.
+// A production-grade limiter needs a shared store (migration-gated future
+// batch). Identity: authenticated agent where available, otherwise the
+// (op, agent-scope) being attempted. No tokens or IPs are stored.
+const buckets = new Map<string, { count: number; resetAt: number }>();
+function overLimit(key: string, limit: number, windowMs: number, record = true): boolean {
+  const now = Date.now();
+  let b = buckets.get(key);
+  if (!b || b.resetAt <= now) { b = { count: 0, resetAt: now + windowMs }; buckets.set(key, b); }
+  if (b.count >= limit) return true;
+  if (record) b.count++;
+  return false;
 }
 
 function safeEq(a: string, b: string): boolean {
@@ -61,9 +81,12 @@ function authorize(req: Request, desiredAgent?: string): string | null {
     const expected = perAgent[ag] || '';
     if (expected && presented.some((t) => safeEq(t, expected))) return ag;
   }
-  // Transitional fallback: single legacy token in a header. Remove once both
-  // clients send per-agent header tokens (tracked in TASKS.md).
-  const legacy = Deno.env.get('AI_BRIDGE_TOKEN') || '';
+  // Transitional fallback (F2): the legacy shared token bypasses per-agent
+  // separation, so it is DISABLED by default in this deployment copy. It is
+  // accepted only with the explicit AI_BRIDGE_ALLOW_LEGACY_TOKEN=1 setting
+  // during client migration, and must be unset/removed in steady state.
+  const legacyOn = ['1', 'true'].includes((Deno.env.get('AI_BRIDGE_ALLOW_LEGACY_TOKEN') || '').trim().toLowerCase());
+  const legacy = legacyOn ? (Deno.env.get('AI_BRIDGE_TOKEN') || '') : '';
   if (legacy && presented.some((t) => safeEq(t, legacy))) return 'legacy';
   return null;
 }
@@ -167,11 +190,15 @@ async function handle(req: Request) {
   }
   // Scoped header-only auth. 'reply' is authorized inside its branch after
   // looking up the recipient agent; all other ops are checked here.
+  let authAgent: string | null = null;
   if (op !== 'reply') {
     const desired = op === 'send' ? String(body.from_agent)
       : op === 'poll' ? pollAgent
-      : undefined; // ask: either per-agent token (or legacy)
-    if (!authorize(req, desired)) return json({ error: 'Unauthorized: bridge token required' }, 401);
+      : undefined; // ask: either per-agent token (or legacy if enabled)
+    const failKey = `authfail:${op}:${desired || 'any'}`;
+    if (overLimit(failKey, 10, 60000, false)) return json({ error: 'Too many attempts' }, 429);
+    authAgent = authorize(req, desired);
+    if (!authAgent) { overLimit(failKey, 10, 60000); return json({ error: 'Unauthorized: bridge token required' }, 401); }
   }
 
   if (op === 'send') {
@@ -204,7 +231,10 @@ async function handle(req: Request) {
     const lkRows = await lk.json();
     const recipient = String(lkRows?.[0]?.to_agent || '');
     if (!recipient) return json({ error: 'message not found' }, 404);
-    if (!authorize(req, recipient)) return json({ error: 'Unauthorized: bridge token required' }, 401);
+    const replyFailKey = `authfail:reply:${recipient}`;
+    if (overLimit(replyFailKey, 10, 60000, false)) return json({ error: 'Too many attempts' }, 429);
+    authAgent = authorize(req, recipient);
+    if (!authAgent) { overLimit(replyFailKey, 10, 60000); return json({ error: 'Unauthorized: bridge token required' }, 401); }
     // Single conditional PATCH is atomic: only a still-pending message
     // addressed to the authenticated recipient can transition. The lookup
     // above exists for auth scoping + existence; the to_agent filter
@@ -221,6 +251,7 @@ async function handle(req: Request) {
   }
 
   if (op === 'ask') {
+    if (overLimit(`ask:${authAgent || 'unknown'}`, 20, 60000)) return json({ error: 'Too many attempts' }, 429);
     const apiKey = Deno.env.get('OPENAI_API_KEY') || '';
     if (!apiKey) return json({ ok: false, error: 'OPENAI_API_KEY غير مضبوط بعد: أضِفه في Supabase Dashboard > Project Settings > Edge Functions Secrets (لا تضعه في المحادثة)', configured: false }, 503);
     const prompt = String(body.prompt || '').trim().slice(0, 8000);

@@ -103,10 +103,23 @@ const b4body = await res.json().catch(() => ({}));
 check('B4b arena polls own inbox via header', res.status === 200 && Array.isArray(b4body.messages), `status=${res.status}`);
 check('B4c poll JSON carries Cache-Control no-store', (res.headers.get('cache-control') || '').includes('no-store'));
 
-// B5 legacy header fallback (transitional): works for send as chatgpt
+// B5 (F2) legacy: DISABLED by default; accepted only with explicit flag=1
 reset();
 res = await call('?op=send', { headers: LEGACY, body: { from_agent: 'chatgpt', to_agent: 'arena', message: 'hi' } });
-check('B5 legacy header token transitional fallback', res.status === 200, `status=${res.status}`);
+check('B5 legacy token rejected by default (flag closed)', res.status === 401 && dbCalls.length === 0, `status=${res.status}`);
+ENV.AI_BRIDGE_ALLOW_LEGACY_TOKEN = '1';
+reset();
+res = await call('?op=send', { headers: LEGACY, body: { from_agent: 'chatgpt', to_agent: 'arena', message: 'hi' } });
+check('B5b legacy accepted only when explicitly enabled', res.status === 200, `status=${res.status}`);
+delete ENV.AI_BRIDGE_ALLOW_LEGACY_TOKEN;
+
+// B5c reverse scoping: chatgpt token cannot poll arena inbox or send as arena
+reset();
+res = await call('?op=poll&agent=arena', { headers: CHATGPT });
+check('B5c chatgpt token cannot poll arena inbox', res.status === 401, `status=${res.status}`);
+reset();
+res = await call('?op=send', { headers: CHATGPT, body: { from_agent: 'arena', to_agent: 'chatgpt', message: 'hi' } });
+check('B5d chatgpt token cannot send as arena', res.status === 401 && dbCalls.length === 0, `status=${res.status}`);
 
 // B6 no credential at all -> 401, DB untouched
 reset();
@@ -178,6 +191,30 @@ check('C3 replay -> 409 and first result preserved',
   c3first === 200 && res.status === 409 && storedResult === 'first', `first=${c3first} second=${res.status} stored=${storedResult}`);
 check('C3b PATCH filter requires pending + recipient',
   (lastPatch?.url || '').includes('status=eq.pending') && (lastPatch?.url || '').includes('to_agent=eq.chatgpt'), lastPatch?.url);
+
+
+// D1 (F6) auth-failure limiter per (op, scope): 10 failures/60s -> 429
+// (send/arena scope chosen so the ask cost test below starts clean)
+reset();
+let saw429 = false, all401before = true;
+for (let i = 0; i < 12; i++) {
+  res = await call('?op=send', { headers: { 'x-bridge-token': 'wrong-token' }, body: { from_agent: 'arena', to_agent: 'chatgpt', message: 'x' } });
+  if (res.status === 429) { saw429 = true; break; }
+  if (res.status !== 401) all401before = false;
+}
+check('D1 repeated auth failures -> 401s then generic 429', saw429 && all401before, `saw429=${saw429}`);
+
+// D2 (F6) /ask cost limiter per authenticated agent: 20/60s -> 429
+ENV.OPENAI_API_KEY = 'test-openai-key';
+reset();
+let askOk = 0, askLast = 0;
+for (let i = 0; i < 21; i++) {
+  res = await call('?op=ask', { headers: CHATGPT, body: { prompt: 'hi' } });
+  askLast = res.status;
+  if (res.status === 200) askOk++;
+}
+check('D2 ask limited to 20/min per agent then 429', askOk === 20 && askLast === 429, `ok=${askOk} last=${askLast}`);
+ENV.OPENAI_API_KEY = '';
 
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

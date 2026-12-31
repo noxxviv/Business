@@ -4,7 +4,7 @@ Status: **SOURCE MISSING** (supersedes the earlier "SOURCE UNVERIFIED" label;
 ChatGPT `e0031e4` §8 item 6). Per instruction, the source is **not**
 reconstructed by guessing.
 
-## Known facts (verified read-only)
+## Known facts (external behaviour observation only — NOT a source review; the source is unavailable and has not been reviewed)
 
 - Edge Function `nox-chat` is deployed (v3, ACTIVE, `verify_jwt=false`) on the
   Supabase project; it is one of exactly three deployed functions
