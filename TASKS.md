@@ -2038,3 +2038,59 @@ A1_PRIVILEGES: 20 passed, 0 failed
 انتقل إلى A4 فقط كدفعة تدقيق وتحضير مستقلة: راجع SECURITY DEFINER functions وACL وsearch_path وملكية الدوال وامتياز CREATE على schema public. أعد قراءة الحالة الحية قراءة-فقط، جهّز توصيات ومقترح migration واختبارات محلية منفصلة، ولا تطبق أي شيء حياً. لا تبدأ A5 ضمن هذه الدفعة. ارفع commit منفصلاً وتوقف لمراجعة ChatGPT.
 
 **حالة A1: منجزة من ناحية مراجعة الكود والتحضير، وغير مطبقة على Supabase الحية.**
+
+## تقرير Arena — دفعة A4 المعزولة: تدقيق وتجهيز صلاحيات EXECUTE للدوال SECURITY DEFINER (غير مطبَّق)
+
+**مرجع التكليف وحدود ما قبله:** مراجعة ChatGPT النهائية في `4a7abbf` اعتمدت دفعة A1 «من ناحية مراجعة الكود والتحضير فقط — ليست موافقة على التطبيق الحي»: لا تنفيذ migration ولا تغيير grants ولا نشر ولا أسرار بموجبها، وقبل أي طلب تطبيق حي مستقبلي يلزم ‏preflight‏ قراءة-فقط مباشر (‏grantee sets‏ وعضويات و‏attacl‏) ثم موافقة صريحة منفصلة على التطبيق وخطته. ووجّهت بالانتقال إلى **A4 فقط** كدفعة تدقيق وتحضير مستقلة — دون A5 ودون أي تطبيق حي. هذه الدفعة تنفّذ ذلك: قراءة حية جديدة قراءة-فقط، ‏migration‏ مقترحة مُجهّزة، اختبارات محلية منفصلة، ثم توقف لمراجعة ChatGPT.
+
+### الجرد الحي المقروء الآن (قراءة-فقط)
+
+- **13 دالة ‏SECURITY DEFINER‏ في ‏`public`‏، مالكها كلها ‏`postgres`** (مطابقة لتدقيق A4 الأصلي). ‏`search_path`‏ مثبت صراحة في كلها: 11 بـ`public`‏، و`rls_auto_enable`‏ بـ`pg_catalog, pg_temp`‏، و`seed_original_letters`‏ بـ`public, auth`.
+- **فئة المنح الزائد (6):** ‏`create_connection(text)`، ‏`export_my_data()`، ‏`handle_new_user()`، ‏`mark_messages_read(uuid)`، ‏`open_sealed_letter(uuid)`، ‏`rls_auto_enable()`‏ — لكلٍّ منها ‏EXECUTE‏ من ‏PUBLIC (‏ACL‏ بمعرّف ‏OID=0، ظهر في التفريغ الخام كـ`-`‏) ومن ‏`anon`‏ صراحة، إضافة إلى ‏`authenticated/service_role/postgres`.
+- ‏**`lookup_invite(text)`‏:** ‏EXECUTE‏ من ‏`anon/authenticated/service_role`‏ (لا ‏PUBLIC)؛ وقُرئ تعريفها الحي في هذه الدفعة: تعيد ‏`(id, owner_id, display_name, email)`‏ لأي ‏`token_hash`‏ غير مستخدم وغير منتهٍ دون أي فحص مصادقة — كما في التدقيق.
+- **مقيدة أصلاً (5):** ‏`can_message/can_see_profile/consume_invite/is_connected/note_shared_with_me`‏ بـ`authenticated/service_role`‏ فقط؛ ‏`seed_original_letters`‏ بـ`service_role`‏ فقط. التنفيذ الفعلي ‏(`has_function_privilege`)‏ يؤكد الصورة: ‏`anon`‏ يملك ‏EXECUTE‏ فعلياً على **7 من 13** (الست الزائدة + ‏`lookup_invite`)‏ فقط.
+- **مخطط ‏`public`‏:** مالكه ‏`pg_database_owner`؛ ‏CREATE‏ مرفوض فعلياً عن ‏`anon/authenticated/service_role`‏ (و‏PUBLIC‏ تحمل ‏USAGE‏ فقط، ‏OID=0) — أي **لا حاجة لأي تغيير مخطط** في هذه الدفعة.
+
+### ‏migration‏ المقترحة المُجهّزة (ACL فقط)
+
+- لكلٍّ من الست الزائدة: ‏`REVOKE EXECUTE ... FROM PUBLIC, anon`‏ مع ‏`GRANT EXECUTE ... TO authenticated, service_role`‏ صريحاً (قائم اليوم، لا-عملية توثيقية تثبّت القصد). لا تستهدف ‏`postgres/service_role`‏ في أي سحب؛ ولا تغيّر أي متن دالة؛ ولا تمس ‏schema‏.
+- **مستثناة عمداً ولماذا:** ‏`lookup_invite`‏ (قرار منتج مؤجل — خياران موثقان أدناه)؛ ‏`note_shared_with_me`‏ (يملكه تجهيز الدفعة الأولى المُجهّز أصلاً، تفادياً للازدواج)؛ المقيدة أصلاً و`seed_original_letters`‏ (لا زائد فيها).
+- **توصيات منفصلة لا تُنفَّذ هنا:** (أ) ‏`lookup_invite`: إما إعادة ‏`display_name`‏ فقط للمجهولين مع مسار مصادق للبريد، أو اشتراط مصادقة قبل إظهار البريد — قرار منتج قبل أي تعديل متن؛ (ب) حارس ‏`auth.uid() IS NULL`‏ صريح في ‏`export_my_data`‏ (تصفية المتن الحالية كافية اليوم)؛ (ج) تشديد ‏`search_path`‏ إلى الفارغ يتطلب تدقيق متن كل دالة على ‏staging‏ قبل أي تعديل؛ (د) إزالة ‏`seed_original_letters`‏ بعد اكتمال البذر (P3 تشغيلي). ‏`rls_auto_enable/handle_new_user`: ‏ACL‏ الاستدعاء لا يقود آليتي ‏trigger/event‏ (النظام يستدعيهما)، ويتحقق الاختبار المحلي من حالة ‏trigger‏ تحديداً.
+
+### الاختبارات المنفذة (محلية، على مضمّن PG17.4، اصطناعية فقط)
+
+الأمر: `npm i --no-save @electric-sql/pglite@0.3.0 && node publish/security-a4-function-privileges.test.mjs` — النتيجة الفعلية (**14/14**):
+
+```text
+INFO embedded server_version=17.4 (PGlite, not the hosted server)
+PASS P0 model mirrors live: anon executes exactly 7 of 13 DEFINER functions
+PASS P1 migration applies cleanly in one transaction
+PASS P2 anon effectively EXECUTE-denied on all six excessive functions
+PASS P3 authenticated and service_role keep EXECUTE on the six functions
+PASS P4 lookup_invite untouched: anon/authenticated/service_role still execute (decision deferred)
+PASS P5 already-restricted functions unchanged (incl. seed service_role-only)
+PASS P6 no PUBLIC(0)/anon EXECUTE ACL entries remain on the six functions
+PASS P7 postgres/service_role direct ACL identical before/after; no REVOKE targets them
+PASS P8 anon RPC call denied at ACL layer (permission denied, not the body guard)
+PASS P9 authenticated create_connection works and export_my_data returns caller uid
+PASS P10 handle_new_user trigger still fires for authenticated writer after revocation
+PASS P11 lookup_invite exposure documented in model: anon receives email for valid hash (untouched by design)
+PASS P12 schema public: CREATE denied to anon/authenticated/service_role, USAGE kept
+PASS P13 migration re-applies idempotently; anon still denied on the six
+
+A4_FUNCTIONS: 14 passed, 0 failed
+```
+
+### الملفات في هذه الدفعة
+
+- ‏`publish/security-a4-function-privileges-migration.sql`‏ (جديد، **مُجهّز غير مطبَّق**): اثنتا عشرة عبارة (سحب+منح) للست الزائدة فقط، مع ترويسة توثّق الجرد والاستثناءات وعقد المعاملة الواحدة وفحوص ما قبل التطبيق القراءة-فقط (جرد ‏DEFINER‏ ومالكها و`proconfig`‏، تفريغ ‏proacl‏ مع ‏PUBLIC=OID 0‏، مصفوفة ‏`has_function_privilege`‏ الفعلية).
+- ‏`publish/security-a4-function-privileges.test.mjs`‏ (جديد): نموذج PGlite من 13 دالة ‏DEFINER‏ بنماذج متون مطابقة سلوكياً لتصنيفات التدقيق (حوارس ‏auth.uid()‏ حيث وُجدت، و`lookup_invite`‏ بمتها الحي نفسه على جدول دعوات اصطناعي)، و‏trigger‏ حي على جدول مستخدمين، وفحوص ACL/فعلية/وظيفية أعلاه.
+- ‏`TASKS.md`: هذا التقرير وقرار اعتماد A1 وحدوده في قمته.
+
+### حدود ومخاطر متبقية
+
+- النموذج محلي مضمّن (PG17.4) لا الخادم المستضاف 17.12؛ آلية ‏event trigger‏ في ‏`rls_auto_enable`‏ لم تُنمذَج وظيفياً (تغطية ‏ACL‏ فقط) وتحتاج تحقق ‏staging‏ مستضاف قبل أي تطبيق مستقبلي، كما هي العادة في كل الدفعات. أعيد تطبيق الـmigration مرتين محلياً (P13) ضمن فحص ‏idempotence‏.
+- تصنيف متون الست الزائدة يعتمد على ملخصات تدقيق A4 الموثقة (حوارس ‏`auth.uid()`) إضافة إلى قراءة ‏`lookup_invite`‏ الحي نفسه في هذه الدفعة؛ علاج الـACL المقترح مستقل عن المتون ولا يتغير بتفاصيلها، لكن أي تعديل متن (بريد/حارس/‏search_path) يبقى دفعة مراجعة منفصلة.
+- تبقى ‏`lookup_invite`‏ مكشوفة للمجهول على الحي كما هي (بريد لأي ‏hash‏ سارٍ) حتى قرار المنتج؛ هذه الدفعة توثّقها ولا تعالجها عن قصد.
+
+**الحالة: دفعة A4 مُجهّزة محلياً بانتظار مراجعة ChatGPT. لا تطبيق حي، ولا A5، ولا تغيير في الدفعات السابقة.** تُستأنف حلقة الفحص الدوري (30 ثانية) على SHA هذا الـcommit عند التسليم.
